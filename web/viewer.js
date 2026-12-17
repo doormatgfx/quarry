@@ -1,0 +1,240 @@
+// A small WebGL2 viewer for the preview mesh.
+
+const VERT = `#version 300 es
+layout(location=0) in vec3 pos;
+layout(location=1) in vec2 uv;
+layout(location=2) in vec4 tint;
+layout(location=3) in uvec4 info;
+layout(location=4) in vec4 nrm;
+uniform mat4 proj;
+out vec3 tex; out vec4 col; out vec3 n; flat out float water; out float dist;
+void main() {
+  gl_Position = proj * vec4(pos, 1.0);
+  tex = vec3(uv, float(info.x + info.y * 256u));
+  col = tint; n = nrm.xyz; water = float(info.w); dist = gl_Position.w;
+}`;
+
+const FRAG = `#version 300 es
+precision highp float; precision highp sampler2DArray;
+uniform sampler2DArray atlas;
+uniform vec3 sun, sunColor, skyColor; uniform float solid;
+in vec3 tex; in vec4 col; in vec3 n; flat in float water; in float dist;
+out vec4 frag;
+void main() {
+  vec4 t = texture(atlas, tex);
+  if (solid > 0.5) { if (t.a < 0.35) discard; t.a = 1.0; }
+  else { t.a = water > 0.5 ? 0.72 : t.a; if (t.a < 0.02) discard; }
+  vec3 m = normalize(gl_FrontFacing ? n : -n);
+  // Crossed plant sheets are lit like the ground they grow from.
+  if (abs(m.x) > 0.2 && abs(m.z) > 0.2) m = vec3(0.0, 1.0, 0.0);
+  float d = max(dot(m, sun), 0.0);
+  vec3 light = skyColor * (0.72 + 0.28 * m.y) + sunColor * d;
+  vec3 c = t.rgb * col.rgb;
+  light = mix(light, vec3(1.35), col.a * smoothstep(0.35, 0.8, max(t.r, max(t.g, t.b))));
+  frag = vec4(c * light, t.a);
+}`;
+
+export class Viewer {
+  constructor(canvas) {
+    this.c = canvas;
+    this.cam = { yaw: 0.65, pitch: 0.62, dist: 100, at: [0, 0, 0] };
+    this.time = 10;
+    this.bind();
+    new ResizeObserver(() => this.draw()).observe(canvas);
+  }
+  init() {
+    if (this.gl) return true;
+    const gl = this.c.getContext("webgl2", { antialias: true });
+    if (!gl) return false;
+    this.gl = gl;
+    const p = (this.prog = gl.createProgram());
+    for (const [k, src] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, FRAG]]) {
+      const s = gl.createShader(k);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      gl.attachShader(p, s);
+    }
+    gl.linkProgram(p);
+    this.u = Object.fromEntries(["proj", "sun", "sunColor", "skyColor", "solid"].map((n) => [n, gl.getUniformLocation(p, n)]));
+    return true;
+  }
+
+  load(buf, keepCamera) {
+    if (!this.init()) throw new Error("This browser has no WebGL 2, which the preview needs.");
+    const gl = this.gl;
+    const n = new DataView(buf).getUint32(0, true);
+    const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)));
+    const px = head.layers * head.texSize ** 2 * 4;
+    const max = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS);
+    if (head.layers > max) throw new Error(`This area uses ${head.layers} textures; your graphics card can preview ${max}.`);
+    for (const t of [this.tex]) if (t) gl.deleteTexture(t);
+    for (const b of [this.vbo, this.ibo]) if (b) gl.deleteBuffer(b);
+    if (this.vao) gl.deleteVertexArray(this.vao);
+
+    this.tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, head.texSize, head.texSize, head.layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(buf, 4 + n, px));
+    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
+
+    this.vao = gl.createVertexArray();
+    gl.bindVertexArray(this.vao);
+    this.vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(buf, 4 + n + px), gl.STATIC_DRAW);
+    const S = 32;
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, S, 0);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, S, 12);
+    gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, S, 20);
+    gl.vertexAttribIPointer(3, 4, gl.UNSIGNED_BYTE, S, 24);
+    gl.vertexAttribPointer(4, 4, gl.BYTE, true, S, 28);
+    for (let i = 0; i < 5; i++) gl.enableVertexAttribArray(i);
+    const idx = new Uint32Array(head.faces * 6);
+    for (let f = 0, o = 0; f < head.faces; f++) {
+      const v = f * 4;
+      idx[o++] = v; idx[o++] = v + 1; idx[o++] = v + 2;
+      idx[o++] = v; idx[o++] = v + 2; idx[o++] = v + 3;
+    }
+    this.ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+
+    this.head = head;
+    if (!keepCamera) {
+      this.cam = this.fit(new Float32Array(buf, 4 + n + px), 0.65, 0.62);
+    }
+    this.draw();
+    return head;
+  }
+
+  draw() {
+    if (this.pending || !this.head) return;
+    this.pending = requestAnimationFrame(() => {
+      this.pending = null;
+      this.paint();
+    });
+  }
+  paint() {
+    const gl = this.gl, r = this.c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    if (!r.width) return;
+    this.c.width = r.width * dpr;
+    this.c.height = r.height * dpr;
+    gl.viewport(0, 0, this.c.width, this.c.height);
+    const h = Math.sin(((this.time - 6) / 12) * Math.PI);
+    const day = Math.min(1, Math.max(0, (h + 0.12) / 0.42));
+    const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+    const dusk = Math.max(0, 1 - Math.abs(h - 0.04) * 4);
+    const bg = mix(mix([0.06, 0.08, 0.16], [0.7, 0.8, 0.88], day), [0.9, 0.58, 0.4], dusk * 0.7);
+    gl.clearColor(...bg, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.useProgram(this.prog);
+    gl.bindVertexArray(this.vao);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
+
+    const { yaw, pitch, dist, at } = this.cam;
+    const dir = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+    const eye = at.map((v, i) => v + dir[i] * dist);
+    const near = Math.max(0.1, dist / 400), far = dist * 4 + 600;
+    gl.uniformMatrix4fv(this.u.proj, false, mul(persp(0.75, r.width / r.height, near, far), look(eye, at)));
+    const a = Math.max(Math.abs(h), 0.06) * 1.1, az = ((12 - this.time) / 12) * Math.PI + (h < 0 ? Math.PI : 0);
+    gl.uniform3f(this.u.sun, Math.cos(a) * Math.sin(az), Math.sin(a), Math.cos(a) * Math.cos(az));
+    gl.uniform3fv(this.u.sunColor, mix([0.1, 0.13, 0.24], mix([0.72, 0.68, 0.6], [0.8, 0.42, 0.2], dusk), day));
+    gl.uniform3fv(this.u.skyColor, mix([0.16, 0.19, 0.3], [0.56, 0.6, 0.66], day));
+
+    gl.disable(gl.BLEND);
+    gl.uniform1f(this.u.solid, 1);
+    gl.drawElements(gl.TRIANGLES, this.head.solid * 6, gl.UNSIGNED_INT, 0);
+    const rest = this.head.faces - this.head.solid;
+    if (rest) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniform1f(this.u.solid, 0);
+      gl.drawElements(gl.TRIANGLES, rest * 6, gl.UNSIGNED_INT, this.head.solid * 24);
+    }
+  }
+
+  bind() {
+    const c = this.c;
+    let last = null;
+    c.addEventListener("pointerdown", (e) => {
+      c.focus({ preventScroll: true });
+      c.setPointerCapture(e.pointerId);
+      last = [e.clientX, e.clientY, e.button || e.shiftKey];
+    });
+    c.addEventListener("pointermove", (e) => {
+      if (!last) return;
+      const dx = e.clientX - last[0], dy = e.clientY - last[1];
+      [last[0], last[1]] = [e.clientX, e.clientY];
+      if (last[2]) this.slide(-dx, dy);
+      else {
+        this.cam.yaw -= dx * 0.006;
+        this.cam.pitch = Math.min(1.55, Math.max(-1.2, this.cam.pitch + dy * 0.006));
+      }
+      this.draw();
+    });
+    for (const ev of ["pointerup", "pointercancel"]) c.addEventListener(ev, () => (last = null));
+    c.addEventListener("contextmenu", (e) => e.preventDefault());
+    c.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      this.cam.dist = Math.min(6000, Math.max(1.5, this.cam.dist * Math.exp(e.deltaY * (e.deltaMode ? 0.05 : 0.0013))));
+      this.draw();
+    }, { passive: false });
+    c.addEventListener("keydown", (e) => {
+      const m = { w: [0, 1], s: [0, -1], a: [-1, 0], d: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
+      if (!m) return;
+      e.preventDefault();
+      const s = this.cam.dist * 0.05, { yaw, at } = this.cam;
+      at[0] += (m[0] * Math.cos(yaw) - m[1] * Math.sin(yaw)) * s;
+      at[2] += (-m[0] * Math.sin(yaw) - m[1] * Math.cos(yaw)) * s;
+      this.draw();
+    });
+  }
+  // Stand where the whole shape just fills the view.
+  fit(data, yaw, pitch) {
+    const right = [Math.cos(yaw), 0, -Math.sin(yaw)];
+    const d = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+    const up = [-Math.sin(yaw) * Math.sin(pitch), Math.cos(pitch), -Math.cos(yaw) * Math.sin(pitch)];
+    const r = this.c.getBoundingClientRect(), ty = Math.tan(0.375), tx = (ty * r.width) / r.height;
+    let [R, L, T, B, far, close] = Array(6).fill(-Infinity);
+    const step = 8 * Math.max(1, Math.floor(data.length / 8 / 400000));
+    for (let i = 0; i < data.length; i += step) {
+      const dot = (v) => v[0] * data[i] + v[1] * data[i + 1] + v[2] * data[i + 2];
+      const x = dot(right), y = dot(up), z = dot(d);
+      R = Math.max(R, tx * z + x); L = Math.max(L, tx * z - x);
+      T = Math.max(T, ty * z + y); B = Math.max(B, ty * z - y);
+      close = Math.max(close, z); far = Math.max(far, -z);
+    }
+    if (R === -Infinity) return { yaw, pitch, dist: 50, at: [0, 0, 0] };
+    const mid = (close - far) / 2, x = (R - L) / 2, y = (T - B) / 2;
+    const dist = Math.max((R + L) / 2 / tx, (T + B) / 2 / ty) - mid;
+    return { yaw, pitch, dist: dist * 1.08 + 1, at: d.map((v, i) => v * mid + right[i] * x + up[i] * y) };
+  }
+  slide(dx, dy) {
+    const { yaw, pitch, dist, at } = this.cam;
+    const k = (dist * 0.79) / this.c.getBoundingClientRect().height;
+    at[0] += (dx * Math.cos(yaw) - dy * Math.sin(pitch) * Math.sin(yaw)) * k;
+    at[1] += dy * Math.cos(pitch) * k;
+    at[2] += (-dx * Math.sin(yaw) - dy * Math.sin(pitch) * Math.cos(yaw)) * k;
+  }
+}
+
+function persp(f, aspect, n, r) {
+  const t = 1 / Math.tan(f / 2);
+  return [t / aspect, 0, 0, 0, 0, t, 0, 0, 0, 0, (r + n) / (n - r), -1, 0, 0, (2 * r * n) / (n - r), 0];
+}
+function look(e, a) {
+  const sub = (p, q) => p.map((v, i) => v - q[i]);
+  const norm = (v) => { const l = Math.hypot(...v) || 1; return v.map((x) => x / l); };
+  const cross = (p, q) => [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+  const dot = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+  const z = norm(sub(e, a)), x = norm(cross([0, 1, 0], z)), y = cross(z, x);
+  return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, e), -dot(y, e), -dot(z, e), 1];
+}
+function mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+  return o;
+}

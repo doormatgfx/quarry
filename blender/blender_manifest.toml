@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+
+id = "quarry"
+version = "0.1.0"
+name = "Quarry"
+tagline = "Import Minecraft scenes cut out with Quarry"
+maintainer = "Quarry"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:MIT"]
+tags = ["Import-Export", "Scene"]
+
+[permissions]
+files = "Read scene folders exported by Quarry"

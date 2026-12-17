@@ -1,0 +1,30 @@
+[package]
+name = "quarry"
+version = "0.1.0"
+edition = "2024"
+description = "Cut pieces out of Minecraft worlds and bring them into Blender"
+license = "MIT"
+repository = "https://github.com/doormatgfx/quarry"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
+parking_lot = "0.12"
+png = "0.17"
+rayon = "1"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+[profile.dev]
+opt-level = 2
