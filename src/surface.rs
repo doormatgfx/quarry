@@ -25,6 +25,8 @@ pub enum Style {
     Surface,
     Height,
     Biome,
+    /// Where players have spent their time.
+    Activity,
 }
 
 pub struct Surface {
@@ -33,6 +35,9 @@ pub struct Surface {
     pub biome: Vec<u16>,
     pub biomes: Vec<String>,
     pub structures: Vec<Structure>,
+    /// Player seconds per chunk, known only right after rendering; the cache
+    /// keeps them in a file of their own.
+    pub inhabited: Option<Vec<u32>>,
 }
 
 pub struct Column {
@@ -150,6 +155,10 @@ impl Surface {
         }
         let states = reg.snapshot();
         let biomes = reg.biomes.snapshot();
+        let mut inhabited = vec![0u32; 1024];
+        for (i, c) in &chunks {
+            inhabited[*i] = c.inhabited;
+        }
         let cols: Vec<(usize, Vec<([u8; 3], i16, u16)>)> = chunks
             .par_iter()
             .map(|(i, c)| {
@@ -175,6 +184,7 @@ impl Surface {
             biome: vec![0; SIZE * SIZE],
             biomes: biomes.into_iter().map(|b| b.name).collect(),
             structures: chunks.into_iter().flat_map(|(_, c)| c.structures).collect(),
+            inhabited: Some(inhabited),
         };
         for (i, col) in cols {
             let (cx, cz) = (i % 32 * 16, i / 32 * 16);
@@ -186,8 +196,9 @@ impl Surface {
         Ok(Some(s))
     }
 
-    /// Shade into RGBA, 1 pixel per block.
-    pub fn shade(&self, style: Style) -> Vec<u8> {
+    /// Shade into RGBA, 1 pixel per block. `activity` holds player seconds per
+    /// chunk and is only looked at by that style.
+    pub fn shade(&self, style: Style, activity: Option<&[u32]>) -> Vec<u8> {
         let mut px = vec![0u8; SIZE * SIZE * 4];
         for z in 0..SIZE {
             for x in 0..SIZE {
@@ -223,6 +234,16 @@ impl Surface {
                                 != self.biome[i]
                         });
                         c.map(|v| v * light * if edge { 0.7 } else { 1.0 })
+                    }
+                    Style::Activity => {
+                        // The land in grey, so that only the time spent has colour.
+                        let [r, g, b] = self.rgb[i].map(|v| v as f32);
+                        let grey = (0.3 * r + 0.55 * g + 0.15 * b) * light * 0.42 + 14.0;
+                        let secs = activity.map_or(0, |a| a[(z >> 4) * 32 + (x >> 4)]);
+                        match heat(secs) {
+                            Some((c, a)) => c.map(|v| grey * (1.0 - a) + v * a * (0.82 + 0.18 * light)),
+                            None => [grey; 3],
+                        }
                     }
                 };
                 for k in 0..3 {
@@ -299,8 +320,137 @@ impl Surface {
             biome,
             biomes,
             structures,
+            inhabited: None,
         })
     }
+}
+
+/// Seconds at which the activity colours begin and end.
+pub const HEAT_RANGE: [f32; 2] = [120.0, 360_000.0];
+
+/// Colour and strength for a number of player seconds: purple for minutes,
+/// through red and orange to pale yellow for a hundred hours.
+pub fn heat(secs: u32) -> Option<([f32; 3], f32)> {
+    const STOPS: [(f32, [f32; 3]); 5] = [
+        (0.0, [58.0, 28.0, 120.0]),
+        (0.3, [158.0, 38.0, 128.0]),
+        (0.6, [236.0, 88.0, 52.0]),
+        (0.85, [252.0, 184.0, 52.0]),
+        (1.0, [255.0, 250.0, 206.0]),
+    ];
+    let secs = secs as f32;
+    if secs < HEAT_RANGE[0] {
+        return None;
+    }
+    let t = ((secs / HEAT_RANGE[0]).ln() / (HEAT_RANGE[1] / HEAT_RANGE[0]).ln()).min(1.0);
+    let w = STOPS.windows(2).find(|w| t <= w[1].0).unwrap_or(&STOPS[3..]);
+    let k = (t - w[0].0) / (w[1].0 - w[0].0);
+    Some((
+        std::array::from_fn(|i| w[0].1[i] + (w[1].1[i] - w[0].1[i]) * k),
+        0.42 + 0.5 * t,
+    ))
+}
+
+/// Player seconds for the 1024 chunks of a region, read without decoding blocks.
+pub fn read_activity(dir: &Store, rx: i32, rz: i32) -> Option<Vec<u32>> {
+    let file = RegionFile::open(dir, rx, rz).ok()??;
+    Some(
+        (0..1024usize)
+            .into_par_iter()
+            .map(|i| {
+                let raw = file.chunk(i % 32, i / 32).ok().flatten();
+                raw.and_then(|r| crate::chunk::inhabited_only(&r)).unwrap_or(0)
+            })
+            .collect(),
+    )
+}
+
+pub fn save_activity(path: &Path, stamp: u64, secs: &[u32]) {
+    let mut out = Vec::with_capacity(8 + secs.len() * 4);
+    out.extend(stamp.to_le_bytes());
+    out.extend(secs.iter().flat_map(|v| v.to_le_bytes()));
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+pub fn load_activity(path: &Path, stamp: u64) -> Option<Vec<u32>> {
+    let f = std::fs::read(path).ok()?;
+    if f.len() != 8 + 4096 || f[..8] != stamp.to_le_bytes() {
+        return None;
+    }
+    Some(
+        f[8..]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+    )
+}
+
+/// One spot where players stayed: a group of chunks around a peak.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+pub struct Place {
+    /// min x, min z, max x, max z in blocks; inclusive.
+    pub bounds: [i32; 4],
+    /// Player hours at the busiest chunk.
+    pub hours: f32,
+}
+
+/// Finds the busiest spots in a map of player seconds per chunk. Time is
+/// counted for every chunk near a player, so each stay is a wide hill; a place
+/// is the top of one.
+pub fn places(secs: &rustc_hash::FxHashMap<(i32, i32), u32>, most: usize) -> Vec<Place> {
+    const LEAST: u32 = 1800;
+    let mut order: Vec<(&(i32, i32), &u32)> = secs.iter().filter(|c| *c.1 >= LEAST).collect();
+    order.sort_unstable_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let mut taken: rustc_hash::FxHashSet<(i32, i32)> = Default::default();
+    let mut out = Vec::new();
+    for (&peak, &top) in order {
+        if out.len() >= most {
+            break;
+        }
+        if taken.contains(&peak) {
+            continue;
+        }
+        // Everything joined to the peak that is at least two thirds as busy.
+        let floor = (top as f32 * 0.66) as u32;
+        let (mut stack, mut core) = (vec![peak], vec![peak]);
+        let mut seen: rustc_hash::FxHashSet<(i32, i32)> = [peak].into_iter().collect();
+        while let Some((x, z)) = stack.pop() {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let q = (x + dx, z + dz);
+                if core.len() < 600
+                    && secs.get(&q).is_some_and(|&v| v >= floor)
+                    && seen.insert(q)
+                {
+                    stack.push(q);
+                    core.push(q);
+                }
+            }
+        }
+        if core.iter().any(|c| taken.contains(c)) {
+            // The shoulder of a busier place that is already listed.
+            taken.extend(core);
+            continue;
+        }
+        let (x0, x1) = (core.iter().map(|c| c.0).min().unwrap(), core.iter().map(|c| c.0).max().unwrap());
+        let (z0, z1) = (core.iter().map(|c| c.1).min().unwrap(), core.iter().map(|c| c.1).max().unwrap());
+        // Nothing else within the reach of one player counts as a place of its own.
+        for z in z0 - 6..=z1 + 6 {
+            for x in x0 - 6..=x1 + 6 {
+                taken.insert((x, z));
+            }
+        }
+        out.push(Place {
+            bounds: [x0 * 16, z0 * 16, x1 * 16 + 15, z1 * 16 + 15],
+            hours: top as f32 / 3600.0,
+        });
+    }
+    out
 }
 
 /// Elevation tints in the manner of a printed relief map.
@@ -615,6 +765,7 @@ mod tests {
                 id: "village".into(),
                 bounds: [1, 2, 3, 4, 5, 6],
             }],
+            inhabited: None,
         };
         s.height[7] = NONE;
         let p = std::env::temp_dir().join(format!("quarry-test-{}.srf", std::process::id()));
@@ -627,5 +778,36 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert_eq!((r.rgb[5], r.height[0], r.height[7]), ([1, 2, 3], -60, NONE));
         assert_eq!(r.structures, s.structures);
+    }
+
+    #[test]
+    fn busy_spots_become_places() {
+        let mut secs = rustc_hash::FxHashMap::default();
+        // Two stays far apart, each a hill of chunks around its middle.
+        for (cx, cz, top) in [(0, 0, 90_000u32), (100, -40, 20_000)] {
+            for dz in -8i32..=8 {
+                for dx in -8i32..=8 {
+                    let far = (dx * dx + dz * dz) as f32;
+                    if far <= 64.0 {
+                        secs.insert((cx + dx, cz + dz), (top as f32 * (1.0 - far / 90.0)) as u32);
+                    }
+                }
+            }
+        }
+        secs.insert((300, 300), 600); // someone passing through
+        let found = places(&secs, 10);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].hours, 25.0);
+        let b = found[0].bounds;
+        assert!(b[0] < 0 && b[2] > 15 && b[2] - b[0] < 16 * 12, "{b:?}");
+        assert!(found[1].bounds[0] > 1400);
+    }
+
+    #[test]
+    fn heat_starts_after_two_minutes() {
+        assert!(heat(60).is_none());
+        let (cold, a) = heat(130).unwrap();
+        let (hot, b) = heat(400_000).unwrap();
+        assert!(cold[2] > cold[0] && hot[0] > 250.0 && b > a);
     }
 }

@@ -114,25 +114,71 @@ pub fn build(
     progress: &(dyn Fn(&str, f32) + Sync),
 ) -> Result<()> {
     let script = scene.join("quarry_blender.py");
-    std::fs::write(&script, SCRIPT)?;
-    let mut child = b
-        .command()
-        .args([
-            "--background",
-            "--factory-startup",
-            "-noaudio",
-            "--python-exit-code",
-            "3",
-            "--python",
-        ])
-        .arg(&script)
+    let mut c = b.command();
+    c.args(["--background", "--factory-startup", "-noaudio"]);
+    run(c, &script, &[scene.as_os_str(), out.as_os_str()], out, "Building .blend in Blender", progress)
+}
+
+/// What to make of a finished `.blend` without opening Blender's window.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RenderOptions {
+    /// The whole animation as a film instead of one picture.
+    pub video: bool,
+    /// `eevee` is quick, `cycles` traces every ray.
+    pub engine: String,
+    /// Picture height in pixels; the width follows at 16:9.
+    pub height: u32,
+    /// The camera to look through, by its name in the file.
+    pub camera: Option<String>,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            video: false,
+            engine: "eevee".into(),
+            height: 1080,
+            camera: None,
+        }
+    }
+}
+
+/// Render a picture or a film of a `.blend` Quarry made.
+pub fn render(
+    b: &Blender,
+    blend: &Path,
+    out: &Path,
+    opts: &RenderOptions,
+    progress: &(dyn Fn(&str, f32) + Sync),
+) -> Result<()> {
+    let script = blend.with_file_name(".quarry_render.py");
+    let mut c = b.command();
+    c.args(["--background", "--factory-startup", "-noaudio"]).arg(blend);
+    let o = serde_json::to_string(opts)?;
+    let stage = if opts.video { "Rendering the film" } else { "Rendering the picture" };
+    run(c, &script, &["--render".as_ref(), out.as_os_str(), o.as_ref()], out, stage, progress)
+}
+
+fn run(
+    mut c: Command,
+    script: &Path,
+    args: &[&std::ffi::OsStr],
+    out: &Path,
+    stage: &str,
+    progress: &(dyn Fn(&str, f32) + Sync),
+) -> Result<()> {
+    std::fs::write(script, SCRIPT)?;
+    let label = format!("{:?}", c.get_program());
+    let mut child = c
+        .args(["--python-exit-code", "3", "--python"])
+        .arg(script)
         .arg("--")
-        .arg(scene)
-        .arg(out)
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("starting {}", b.label()))?;
+        .with_context(|| format!("starting {label}"))?;
     let err = child.stderr.take().unwrap();
     let errors = std::thread::spawn(move || {
         BufReader::new(err)
@@ -150,14 +196,14 @@ pub fn build(
             .strip_prefix("QUARRY ")
             .and_then(|p| p.parse::<f32>().ok())
         {
-            progress("Building .blend in Blender", p);
+            progress(stage, p);
         }
         log.push_str(&l);
         log.push('\n');
     }
     let status = child.wait()?;
     log.push_str(&errors.join().unwrap_or_default());
-    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(script);
     if !status.success() || !out.exists() {
         let tail: Vec<&str> = log
             .lines()

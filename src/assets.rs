@@ -201,6 +201,33 @@ impl Assets {
         t
     }
 
+    /// A texture put together by Quarry itself (a player's skin, a banner with
+    /// its patterns), made the first time its id is asked for.
+    pub fn made(&self, id: &str, make: impl FnOnce() -> Option<(u32, u32, Vec<u8>)>) -> TexId {
+        if let Some(&t) = self.tex.read().by_id.get(id) {
+            return t;
+        }
+        let built = make().filter(|(w, h, px)| *w > 0 && px.len() == (*w * *h * 4) as usize);
+        let mut st = self.tex.write();
+        if let Some(&t) = st.by_id.get(id) {
+            return t;
+        }
+        let t = match built {
+            Some((w, h, px)) => {
+                st.list.push(Arc::new(Texture::new(id, w, h, px, 1, 1.0)));
+                st.list.len() as TexId - 1
+            }
+            None => MISSING,
+        };
+        st.by_id.insert(id.to_string(), t);
+        t
+    }
+
+    /// The first of these textures that exists.
+    pub fn first(&self, ids: &[&str]) -> Option<TexId> {
+        ids.iter().find(|n| self.has_texture(n)).map(|n| self.texture(n))
+    }
+
     fn load_texture(&self, id: &str) -> Option<Texture> {
         let path = asset_path(id, "textures", "png");
         let (w, full_h, rgba) = decode_png(&self.read(&path)?).ok()?;

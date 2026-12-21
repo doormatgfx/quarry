@@ -14,3 +14,4 @@ tags = ["Import-Export", "Scene"]
 
 [permissions]
 files = "Read scene folders exported by Quarry"
+network = "Talk to Quarry on this computer for the live link"

@@ -3,6 +3,7 @@
 use crate::biome;
 use crate::blocks::{AIR, Registry, StateId};
 use crate::nbt::{self, Tag};
+use crate::things::{self, BlockThing, Thing};
 use anyhow::{Result, bail};
 
 /// Palette-compressed values, unpacked on demand.
@@ -94,6 +95,12 @@ pub struct Chunk {
     pub sections: Vec<Section>,
     pub structures: Vec<Structure>,
     pub data_version: i32,
+    /// Seconds that players have spent near this chunk.
+    pub inhabited: u32,
+    /// Mobs and the like, in worlds that keep them inside the chunk; and the
+    /// extra data of signs and banners. Only read when asked for.
+    pub things: Vec<Thing>,
+    pub block_things: Vec<BlockThing>,
     /// Pre-1.18 biome array: 256 columns or 4×4×4 cells.
     old_biomes: Vec<u16>,
 }
@@ -120,6 +127,11 @@ fn generated(status: &str) -> bool {
 impl Chunk {
     /// `None` when the chunk is not generated far enough to show.
     pub fn parse(reg: &Registry, data: &[u8]) -> Result<Option<Self>> {
+        Self::parse_with(reg, data, false)
+    }
+
+    /// As `parse`; `things` also reads what is in the chunk besides blocks.
+    pub fn parse_with(reg: &Registry, data: &[u8], things: bool) -> Result<Option<Self>> {
         let root = nbt::parse(data)?;
         let data_version = root.get("DataVersion").and_then(Tag::int).unwrap_or(0) as i32;
         if data_version < 1451 {
@@ -198,10 +210,21 @@ impl Chunk {
                 structures.extend(read_structure(v));
             }
         }
+        let (mut found, mut block_things) = (Vec::new(), Vec::new());
+        if things {
+            for e in lv.get("Entities").map(Tag::list).unwrap_or(&[]) {
+                things::read_entity(e, &mut found);
+            }
+            let blocks = lv.get("block_entities").or(lv.get("TileEntities"));
+            block_things.extend(blocks.map(Tag::list).unwrap_or(&[]).iter().filter_map(things::read_block));
+        }
         Ok(Some(Self {
             sections,
             structures,
             data_version,
+            inhabited: inhabited(lv),
+            things: found,
+            block_things,
             old_biomes,
         }))
     }
@@ -245,6 +268,18 @@ impl Chunk {
         let hi = self.sections.iter().rev().find(|s| !s.is_air())?;
         Some((lo.y * 16, hi.y * 16 + 15))
     }
+}
+
+/// The game counts ticks; twenty to a second.
+fn inhabited(level: &Tag) -> u32 {
+    let ticks = level.get("InhabitedTime").and_then(Tag::int).unwrap_or(0);
+    (ticks.max(0) / 20).min(u32::MAX as i64) as u32
+}
+
+/// Player seconds for every chunk of a region, without decoding any blocks.
+pub fn inhabited_only(data: &[u8]) -> Option<u32> {
+    let root = nbt::parse(data).ok()?;
+    Some(inhabited(root.get("Level").unwrap_or(&root)))
 }
 
 /// A palette entry. Up to 26.2 this is `{Name, Properties}`; 26.3 writes

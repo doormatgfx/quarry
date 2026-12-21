@@ -6,6 +6,7 @@ mod biome;
 mod blender;
 mod blocks;
 mod chunk;
+mod creatures;
 mod entity_models;
 mod export;
 mod mesh;
@@ -14,8 +15,10 @@ mod nbt;
 mod region;
 mod server;
 mod session;
+mod skins;
 mod store;
 mod surface;
+mod things;
 mod world;
 
 use anyhow::{Result, anyhow, bail};
@@ -89,15 +92,22 @@ struct Export {
     /// Keep the scene folder for the Blender add-on
     #[arg(long)]
     keep_scene: bool,
-    /// Join flat areas into larger faces
+    /// Join flat areas into larger faces, at the cost of the random texture turns
     #[arg(long)]
     merge: bool,
+    /// Keep every block face on its own instead of joining identical neighbours
+    #[arg(long)]
+    separate: bool,
     /// Keep every cave, however deep
     #[arg(long)]
     caves: bool,
-    /// Layers to leave out: terrain, vegetation, water, lava, glass, lights, builds
+    /// Layers to leave out: terrain, vegetation, water, lava, glass, lights, builds,
+    /// players, creatures, details
     #[arg(long, value_delimiter = ',')]
     without: Vec<String>,
+    /// Download players' own skins from Mojang (the only time Quarry goes online)
+    #[arg(long)]
+    skins: bool,
     /// Blocks to leave out; * is a wildcard
     #[arg(long, value_delimiter = ',')]
     hide: Vec<String>,
@@ -108,8 +118,11 @@ struct Export {
     #[arg(long, default_value = "none")]
     animation: String,
     /// Time of day, 0 to 24
-    #[arg(long, default_value_t = 10.0)]
+    #[arg(long, default_value_t = 16.0)]
     time: f32,
+    /// A ready-made style: natural, miniature, clay, blueprint, dawn, rain or snow
+    #[arg(long, default_value = "natural")]
+    look: String,
     /// Resource packs to use on top, lowest first
     #[arg(long)]
     pack: Vec<PathBuf>,
@@ -199,9 +212,11 @@ fn export_cli(e: Export, jar: Option<PathBuf>) -> Result<()> {
     let mo = mesh::MeshOptions {
         hide_caves: !e.caves,
         merge: e.merge,
+        join: !e.separate,
         group,
         skip_layers: e.without,
         skip_blocks: e.hide,
+        player_skins: e.skins,
         ..Default::default()
     };
     let eo = export::ExportOptions {
@@ -212,6 +227,7 @@ fn export_cli(e: Export, jar: Option<PathBuf>) -> Result<()> {
         raw: e.keep_scene,
         time: e.time,
         animation: e.animation,
+        look: e.look,
         ..Default::default()
     };
     let sel = mesh::Selection {
@@ -231,6 +247,15 @@ fn export_cli(e: Export, jar: Option<PathBuf>) -> Result<()> {
         "{} blocks, {} faces, {} materials, {} objects in {:.1}s",
         out.stats.blocks, out.stats.faces, out.materials, out.objects, out.seconds
     );
+    if out.stats.players + out.stats.creatures + out.stats.details > 0 {
+        println!(
+            "{} players, {} creatures, {} details",
+            out.stats.players, out.stats.creatures, out.stats.details
+        );
+    }
+    for (n, c) in out.stats.undrawn.iter().take(10) {
+        println!("  no model yet: {n} ×{c}");
+    }
     for (n, c) in out.stats.unsupported.iter().take(10) {
         println!("  not drawn: {n} ×{c}");
     }

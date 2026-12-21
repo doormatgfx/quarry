@@ -80,7 +80,7 @@ impl Build<'_> {
     }
 }
 
-fn yaw_of(facing: &str) -> f32 {
+pub fn yaw_of(facing: &str) -> f32 {
     match facing {
         "west" => 90.0,
         "north" => 180.0,

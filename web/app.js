@@ -1,21 +1,30 @@
-import { MapView } from "/map.js";
+import { MapView, FONT } from "/map.js";
 import { Viewer } from "/viewer.js";
 
 const $ = (id) => document.getElementById(id);
 const fmt = (n) => n.toLocaleString("en-US");
 const nice = (s) => s.replace(/^minecraft:/, "").replaceAll("_", " ");
 
-const LAYERS = ["terrain", "vegetation", "water", "lava", "glass", "lights", "builds"];
+const LAYERS = ["terrain", "vegetation", "water", "lava", "glass", "lights", "builds", "players", "creatures", "details"];
 const PRESETS = {
   Landscape: { skip: [], hide_caves: true, cave_depth: 24, cut_faces: true, tidy_edges: true, dense_leaves: true, merge: false },
   Diorama: { skip: [], hide_caves: true, cave_depth: 10, cut_faces: true, tidy_edges: true, dense_leaves: true, merge: false, animation: "turntable" },
   "Builds only": { skip: ["terrain", "vegetation", "water", "lava"], hide_caves: false, cut_faces: false, tidy_edges: false },
   "Cave system": { skip: ["vegetation"], hide_caves: false, cut_faces: false, tidy_edges: false },
-  "Distant backdrop": { skip: [], hide_caves: true, cave_depth: 4, cut_faces: false, tidy_edges: true, dense_leaves: false, merge: true },
+  "Distant backdrop": { skip: ["players", "creatures", "details"], hide_caves: true, cave_depth: 4, cut_faces: false, tidy_edges: true, dense_leaves: false, merge: true },
+};
+const LOOKS = {
+  natural: ["Natural", "As in the game, with real light"],
+  miniature: ["Miniature", "Tilt-shift: a sliver is sharp, the rest blurs, like a model on a table"],
+  clay: ["Clay model", "One matte material, so only the shapes speak"],
+  blueprint: ["Blueprint", "White lines on blue, one line per block edge"],
+  dawn: ["Misty dawn", "Low sun through mist that hangs in the valleys"],
+  rain: ["Rain", "Falling rain, wet ground and puddles"],
+  snow: ["Snowfall", "Falling flakes and a white blanket on everything under open sky"],
 };
 const DEEP = ["mineshaft", "trial_chambers", "ancient_city", "stronghold", "buried_treasure", "fossil"];
 
-const state = { world: null, dim: 0, y: [0, 0], autoY: true, skip: new Set(), range: null, profile: null };
+const state = { world: null, dim: 0, y: [0, 0], autoY: true, skip: new Set(), range: null, profile: null, shots: [] };
 
 // ------------------------------------------------------------------ server
 
@@ -62,6 +71,12 @@ const viewer = new Viewer($("view3d"));
 const viewKey = () => `quarry:${state.world.info.id}:${state.dim}`;
 const base = () => `/api/w/${state.world.info.id}/${state.dim}`;
 
+// How much of a slider's bar is filled.
+function fillBar(id) {
+  const r = $(id);
+  r.parentElement.style.setProperty("--p", (r.value - r.min) / (r.max - r.min));
+}
+
 function setTool(t) {
   map.set({ tool: t });
   document.querySelectorAll("[data-tool]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.tool === t));
@@ -70,14 +85,20 @@ document.querySelectorAll("[data-tool]").forEach((b) => (b.onclick = () => setTo
 document.querySelectorAll("[data-style]").forEach((b) => (b.onclick = () => {
   map.set({ style: b.dataset.style });
   document.querySelectorAll("[data-style]").forEach((o) => o.setAttribute("aria-pressed", o === b));
+  $("heat").hidden = b.dataset.style !== "activity";
+  loadPlaces();
 }));
 $("zoom-in").onclick = () => map.zoom(2);
 $("zoom-out").onclick = () => map.zoom(0.5);
 $("show-structures").onchange = (e) => map.set({ showMarkers: e.target.checked });
 
 const applySlice = debounce(() => map.set({ ceil: $("slice").checked ? $("slice-y").value : "sky" }), 250);
-$("slice").onchange = () => { $("slice-box").hidden = !$("slice").checked; applySlice(); };
-$("slice-y").oninput = () => { $("slice-out").textContent = $("slice-y").value; applySlice(); };
+const showSlice = () => {
+  $("slice-box").hidden = !$("slice").checked;
+  $("slice-out").textContent = $("slice-y").value;
+  fillBar("slice-y");
+};
+$("slice").onchange = $("slice-y").oninput = () => { showSlice(); applySlice(); };
 
 const askProbe = debounce(async (x, z) => {
   const p = await get(`${base()}/probe?x=${x}&z=${z}&ceil=${map.ceil}`).catch(() => null);
@@ -97,6 +118,34 @@ function status(x, z, p) {
   const s = document.createElement("span");
   if (p) s.textContent = `${nice(p.block)} in ${nice(p.biome)}`;
   $("status").replaceChildren(b, ...(p ? [s] : []));
+}
+
+// Busy spots are only looked for once the activity map has been asked for.
+let placeTimer;
+const hours = (h) => (h < 1 ? `${Math.round(h * 60)} min` : `${h < 10 ? h.toFixed(1) : fmt(Math.round(h))} h`);
+const loadPlaces = async () => {
+  clearTimeout(placeTimer);
+  if (!state.world || map.style !== "activity") return showMarkers();
+  const w = state.world, dim = state.dim;
+  const found = await get(`${base()}/places`).catch(() => null);
+  if (!found || state.world !== w || state.dim !== dim || map.style !== "activity") return;
+  const reading = found.scanned < found.total;
+  $("heat-note").textContent = reading ? `Reading ${Math.round((found.scanned / found.total) * 100)}%` : "";
+  if (reading) {
+    placeTimer = setTimeout(loadPlaces, 1500);
+    // Tiles drawn before their regions were read fill in as the reading goes on.
+    if (found.scanned - (state.placesRead ?? 0) > found.total / 12) { state.placesRead = found.scanned; map.clearTiles(); }
+  } else if (state.placesRead) { state.placesRead = 0; map.clearTiles(); }
+  state.places = found.list.map((p, i) => {
+    const [x0, z0, x1, z1] = p.bounds;
+    return { kind: "place", label: `${i ? "Busy spot" : "Busiest spot"}, ${hours(p.hours)}`, x: (x0 + x1 + 1) / 2, z: (z0 + z1 + 1) / 2, bounds: p.bounds, hours: p.hours };
+  });
+  showMarkers();
+};
+function showMarkers() {
+  const places = map.style === "activity" ? state.places ?? [] : [];
+  map.set({ markers: [...(state.markers ?? []), ...places] });
+  if ($("goto").open) listPlaces();
 }
 
 let markerTimer;
@@ -119,8 +168,7 @@ const loadMarkers = async () => {
   if (id === "minecraft:overworld") out.push({ kind: "spawn", label: "Spawn", x: w.info.spawn[0] + 0.5, z: w.info.spawn[2] + 0.5 });
   w.players.filter((p) => p.dim === id).forEach((p) => out.push({ kind: "player", label: p.name ?? "Player", x: p.pos[0], z: p.pos[2] }));
   state.markers = out;
-  map.set({ markers: out });
-  if ($("goto").open) listPlaces();
+  showMarkers();
 };
 
 // Options picked for an underground structure must not stick to the next selection.
@@ -130,6 +178,14 @@ function leaveDeep() {
 }
 function pickMarker(m) {
   leaveDeep();
+  if (m.kind === "place") {
+    const [x0, z0, x1, z1] = m.bounds;
+    const sel = { x0, z0, x1, z1 };
+    map.set({ sel });
+    map.frame(x0, z0, x1, z1, 1.6);
+    state.autoY = true;
+    return setSelection(sel);
+  }
   if (m.kind !== "structure") return map.frame(m.x - 100, m.z - 100, m.x + 100, m.z + 100);
   const [x0, y0, z0, x1, y1, z1] = m.bounds, pad = m.deep ? 1 : 8;
   const sel = { x0: x0 - pad, z0: z0 - pad, x1: x1 + pad, z1: z1 + pad };
@@ -150,7 +206,8 @@ function pickMarker(m) {
 
 function showSize(s) {
   const h = state.y[1] - state.y[0] + 1;
-  $("sel-size").textContent = s ? `${fmt(s.x1 - s.x0 + 1)} × ${fmt(s.z1 - s.z0 + 1)}${h > 1 ? ` × ${h}` : ""} blocks` : "";
+  if (!s) return void ($("sel-size").textContent = "Select an area");
+  $("sel-size").replaceChildren(`${fmt(s.x1 - s.x0 + 1)} × ${fmt(s.z1 - s.z0 + 1)}${h > 1 ? ` × ${h}` : ""} `, el("small", { textContent: "blocks" }));
 }
 function setSelection(s) {
   $("sel-empty").hidden = !!s;
@@ -241,22 +298,26 @@ function drawProfile() {
   const y = (v) => (hi - v) * k;
   g.imageSmoothingEnabled = false;
   g.drawImage(state.profile, 0, y(state.range.hi + 1), r.width, (state.range.hi - state.range.lo + 1) * k);
-  g.fillStyle = "rgb(16 20 23 / .66)";
+  g.fillStyle = "rgb(18 18 18 / .72)";
   const top = y(state.y[1] + 1), bottom = y(state.y[0]);
   g.fillRect(0, 0, r.width, top);
   g.fillRect(0, bottom, r.width, H - bottom);
-  g.font = "12.5px system-ui, sans-serif";
+  g.font = `600 13px ${FONT}`;
   g.textBaseline = "middle";
+  g.textAlign = "center";
   for (const [p, v] of [[top, state.y[1]], [bottom, state.y[0]]]) {
-    g.fillStyle = "#fff";
-    g.fillRect(0, p - 1.5, r.width, 3);
-    g.fillStyle = "#ff5c8a";
-    for (let x = 0; x < r.width; x += 18) g.fillRect(x, p - 1.5, 9, 3);
-    const w = g.measureText(v).width + 10, ty = Math.min(H - 10, Math.max(10, p));
-    g.fillStyle = "#ff5c8a";
-    g.fillRect(r.width - w - 6, ty - 9, w, 18);
-    g.fillStyle = "#2a0712";
-    g.fillText(v, r.width - w - 1, ty + 0.5);
+    const at = Math.min(H - 1.5, Math.max(1.5, p));
+    g.fillStyle = "rgb(0 0 0 / .4)";
+    g.fillRect(0, at - 2.5, r.width, 5);
+    g.fillStyle = "#ededed";
+    g.fillRect(0, at - 1.5, r.width, 3);
+    // The grip carries the height.
+    const w = Math.max(40, g.measureText(v).width + 20), ty = Math.min(H - 16, Math.max(16, p));
+    g.beginPath();
+    g.roundRect(r.width - w - 12, ty - 12, w, 24, 8);
+    g.fill();
+    g.fillStyle = "#161616";
+    g.fillText(v, r.width - w / 2 - 12, ty + 1);
   }
 }
 let grab = null;
@@ -283,11 +344,18 @@ pc.onpointerup = pc.onpointercancel = () => { if (grab) { grab = null; queuePrev
 // ----------------------------------------------------------------- options
 
 for (const l of LAYERS) {
-  const b = document.createElement("button");
-  b.textContent = { vegetation: "Plants", builds: "Builds" }[l] ?? l[0].toUpperCase() + l.slice(1);
+  const b = el("button", { textContent: { vegetation: "Plants" }[l] ?? l[0].toUpperCase() + l.slice(1) });
+  b.insertAdjacentHTML("beforeend", '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.500l2.800 2.700L10 3"/></svg>');
+  b.title = { players: "Everyone who has played, standing where they logged out", creatures: "Animals, monsters and villagers", details: "Sign text, banners, item frames, paintings, armour stands, boats and minecarts" }[l] ?? "";
   b.dataset.layer = l;
   b.onclick = () => { state.skip.has(l) ? state.skip.delete(l) : state.skip.add(l); options(); };
   $("keep").append(b);
+}
+for (const [id, [name, title]] of Object.entries(LOOKS)) {
+  const b = el("button", { title }, el("img", { src: `/looks/${id}.jpg`, alt: "", width: 360, height: 216 }), name);
+  b.dataset.look = id;
+  b.onclick = () => { state.look = id; showOptions(); };
+  $("looks").append(b);
 }
 for (const p of Object.keys(PRESETS)) {
   const b = document.createElement("button");
@@ -308,18 +376,21 @@ function applyPreset(name) {
 const clock = (t) => `${String(Math.floor(t) % 24).padStart(2, "0")}:${String(Math.round((t % 1) * 60)).padStart(2, "0")}`;
 function showOptions() {
   document.querySelectorAll("[data-layer]").forEach((b) => b.setAttribute("aria-pressed", !state.skip.has(b.dataset.layer)));
+  document.querySelectorAll("[data-look]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.look === (state.look ?? "natural")));
   document.querySelectorAll("#presets button").forEach((b) => b.setAttribute("aria-pressed", b.textContent === state.preset));
   const out = (id, t) => ($(id).parentElement.querySelector("output").textContent = t);
   out("cave_depth", `${$("cave_depth").value} deep`);
   out("time", clock(+$("time").value));
   const w = +$("water").value;
   out("water", w < 0.15 ? "game" : w > 0.85 ? "real" : `${Math.round(w * 100)}%`);
+  ["cave_depth", "time", "water"].forEach(fillBar);
   $("cave-row").hidden = !$("hide_caves").checked;
 }
 function options() {
   showOptions();
   queuePreview();
 }
+$("player_skins").addEventListener("input", options);
 for (const id of ["hide_caves", "cave_depth", "cut_faces", "tidy_edges", "dense_leaves", "skip-blocks"])
   $(id).addEventListener("input", () => { state.preset = null; options(); });
 for (const id of ["merge", "water"]) $(id).addEventListener("input", showOptions);
@@ -338,11 +409,13 @@ function ask() {
       merge: on("merge"), tidy_edges: on("tidy_edges"), dense_leaves: on("dense_leaves"), group: $("group").value,
       skip_layers: [...state.skip],
       skip_blocks: $("skip-blocks").value.split(/[\s,]+/).filter(Boolean),
+      player_skins: on("player_skins"),
     },
     export: {
       name: $("name").value || state.world.info.name, out_dir: $("out_dir").value || null,
       blend: on("blend"), glb: on("glb"), raw: on("raw"), lights: on("lights"), world_coords: on("world_coords"),
       time: +$("time").value, water: +$("water").value, animation: $("animation").value,
+      cameras: state.shots, look: state.look ?? "natural",
     },
   };
 }
@@ -363,18 +436,28 @@ const preview = guard(async (keep) => {
     viewer.time = +$("time").value;
     const h = viewer.load(buf, keep);
     const b = document.createElement("b");
-    b.textContent = `${fmt(h.stats.blocks)} blocks, ${h.materials} materials`;
+    b.textContent = `${fmt(h.stats.blocks)} blocks, ${h.materials} materials${living(h.stats)}`;
     const odd = h.stats.unsupported;
-    const extra = odd.length ? ` · Not drawn: ${odd.slice(0, 4).map(([n]) => nice(n)).join(", ")}${odd.length > 4 ? ` and ${odd.length - 4} more` : ""}` : "";
-    $("viewer-info").replaceChildren(b, " · Drag to turn, right-drag to move, scroll to zoom" + extra);
+    const lines = ["Drag to turn, right-drag to slide, scroll to zoom, WASD and Q/E to fly"];
+    if (odd.length) lines.push(`Not drawn: ${odd.slice(0, 4).map(([n]) => nice(n)).join(", ")}${odd.length > 4 ? ` and ${odd.length - 4} more` : ""}`);
+    $("viewer-info").replaceChildren(b, ...lines.map((t) => el("span", { textContent: t })));
     if (!keep) $("view3d").focus();
   } finally {
     if (turn === previewTurn) $("preview").textContent = "3D preview";
   }
 });
-const queuePreview = debounce(() => { if (!$("viewer").hidden) preview(true); }, 350);
+const count = (n, one, many) => `${fmt(n)} ${n === 1 ? one : many}`;
+function living(st) {
+  const l = [];
+  if (st.players) l.push(count(st.players, "player", "players"));
+  if (st.creatures) l.push(count(st.creatures, "creature", "creatures"));
+  return l.length ? `, ${l.join(", ")}` : "";
+}
+const refreshPreview = debounce(() => { if (!$("viewer").hidden) preview(true); }, 350);
+const queuePreview = () => { refreshPreview(); follow(); };
 $("preview").onclick = () => preview(false);
 const closeViewer = () => {
+  viewer.stop();
   previewTurn++;
   $("preview").textContent = "3D preview";
   $("viewer").hidden = true;
@@ -382,6 +465,76 @@ const closeViewer = () => {
   map.resize();
 };
 $("viewer-close").onclick = closeViewer;
+
+// Views saved here become cameras in Blender; the bright frame is what they see.
+const LEG = 4; // seconds from one view to the next, here and in Blender
+function showShots() {
+  $("shot-list").replaceChildren(...state.shots.map((s, i) => el("span", {},
+    el("button", { textContent: `View ${i + 1}`, title: "Look from here again", onclick: () => viewer.goTo(s) }),
+    el("button", { textContent: "×", title: `Forget view ${i + 1}`, ariaLabel: `Forget view ${i + 1}`, onclick: () => { state.shots.splice(i, 1); showShots(); } }))));
+  $("shot-play").hidden = state.shots.length < 2;
+}
+function saveShot() {
+  if (state.shots.length >= 24) return toast("That is plenty of views. Forget one first.");
+  state.shots.push(viewer.view());
+  showShots();
+  toast(state.shots.length === 1 ? "Saved. The Blender file will open through this camera." : `Saved. The camera will fly through ${state.shots.length} views, ${(state.shots.length - 1) * LEG} seconds in all.`, 3500);
+}
+$("view3d").addEventListener("saveview", saveShot);
+$("shot-add").onclick = () => { saveShot(); $("view3d").focus(); };
+$("shot-play").onclick = () => {
+  if (viewer.playing) return viewer.stop();
+  $("shot-play").textContent = "Stop";
+  viewer.play(state.shots, LEG, () => ($("shot-play").textContent = "Play"));
+};
+
+// --------------------------------------------------------------- live link
+
+// A Blender with the add-on connected takes new selections as they are made.
+const link = { on: false, busy: false, again: false, file: "", last: "" };
+function showLink() {
+  $("link").hidden = !link.on;
+  $("link-hint").hidden = link.on;
+  $("send").disabled = !map.sel || link.busy;
+  if (!link.busy) $("link-note").textContent = link.last || `Blender is listening (${link.file})`;
+}
+async function pollLink() {
+  try {
+    const l = await (await fetch("/api/link")).json();
+    [link.on, link.file] = [l.connected, l.file];
+  } catch {
+    link.on = false;
+  }
+  showLink();
+}
+setInterval(pollLink, 2000);
+const send = guard(async () => {
+  if (!map.sel || !state.world || !link.on) return;
+  if (link.busy) return void (link.again = true);
+  link.busy = true;
+  showLink();
+  try {
+    const { job } = await get(`${base()}/send`, ask());
+    for (;;) {
+      const j = await get(`/api/job/${job}`);
+      if (j.done) {
+        if (j.error) throw new Error(j.error);
+        link.last = `Sent to Blender: ${fmt(j.output.stats.faces)} faces${living(j.output.stats)}`;
+        break;
+      }
+      $("link-note").textContent = `${j.stage}…`;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  } finally {
+    link.busy = false;
+    showLink();
+    if (link.again) { link.again = false; send(); }
+  }
+});
+$("send").onclick = send;
+const followSoon = debounce(() => { if (link.on && $("follow").checked) send(); }, 700);
+function follow() { followSoon(); }
+$("follow").onchange = follow;
 
 // ------------------------------------------------------------------ export
 
@@ -425,16 +578,60 @@ function jobDone(n, o) {
   });
   const kids = [
     el("strong", { textContent: `Exported in ${o.seconds.toFixed(1)} s` }),
-    el("p", { textContent: `${fmt(o.stats.faces)} faces, ${o.materials} materials, ${o.objects} objects${o.lights ? `, ${Math.min(400, o.lights)} lamps` : ""}` }),
+    el("p", { textContent: `${fmt(o.stats.faces)} faces, ${o.materials} materials, ${o.objects} objects${o.lights ? `, ${Math.min(400, o.lights)} lamps` : ""}${living(o.stats)}` }),
     el("p", { textContent: o.folder }),
   ];
   if (o.stats.missing_chunks) kids.push(el("p", { textContent: `${fmt(o.stats.missing_chunks)} chunks here are not generated yet and were left empty.` }));
+  const shy = o.stats.undrawn ?? [];
+  if (shy.length) kids.push(el("p", { textContent: `No model yet for: ${shy.slice(0, 5).map(([b, c]) => `${nice(b)} ×${c}`).join(", ")}${shy.length > 5 ? ` and ${shy.length - 5} more kinds` : ""}` }));
   if (odd.length) kids.push(el("p", { textContent: `Not drawn: ${odd.slice(0, 5).map(([b, c]) => `${nice(b)} ×${c}`).join(", ")}${odd.length > 5 ? ` and ${odd.length - 5} more kinds` : ""}` }));
   for (const t of o.notes) kids.push(el("p", { className: "bad", textContent: t }));
   const row = el("div", { className: "row" });
   if (o.files.some((f) => f.endsWith(".blend"))) row.append(el("button", { className: "btn small primary", textContent: "Open in Blender", onclick: open("blender") }));
   row.append(el("button", { className: "btn small", textContent: "Show folder", onclick: open("folder") }));
   $("job").replaceChildren(...kids, row);
+  if (o.files.some((f) => f.endsWith(".blend"))) $("job").append(renderBox(n));
+}
+
+// A picture or a film of the export, made by Blender in the background.
+function renderBox(n) {
+  const pick = (label, opts) => el("select", { ariaLabel: label }, ...opts.map(([v, t]) => el("option", { value: v, textContent: t })));
+  const engine = pick("Quality", [["eevee", "Quick (EEVEE)"], ["cycles", "Best (Cycles)"]]);
+  const height = pick("Size", [["1080", "1920 × 1080"], ["720", "1280 × 720"], ["2160", "3840 × 2160"]]);
+  const still = el("button", { className: "btn small", textContent: "Render picture" });
+  const film = el("button", { className: "btn small", textContent: "Render film" });
+  const status = el("p"), bar = el("i"), meter = el("div", { className: "bar", hidden: true }, bar), result = el("div");
+  const run = (video) => guard(async () => {
+    still.disabled = film.disabled = true;
+    meter.hidden = false;
+    bar.style.width = "0";
+    try {
+      const { job } = await get(`/api/job/${n}/render`, { video, engine: engine.value, height: +height.value });
+      for (;;) {
+        const j = await get(`/api/job/${job}`);
+        status.textContent = j.stage;
+        bar.style.width = `${Math.round(j.progress * 100)}%`;
+        if (j.done) {
+          if (j.error) throw new Error(j.error);
+          const src = `/api/job/${job}/file`;
+          result.replaceChildren(video ? el("video", { src, controls: true, loop: true, autoplay: true, muted: true }) : el("a", { href: src, target: "_blank" }, el("img", { src, alt: "The rendered picture" })));
+          status.textContent = `${j.output.file}, ${j.output.seconds.toFixed(0)} s`;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    } catch (e) {
+      status.textContent = e.message;
+      status.className = "bad";
+      throw e;
+    } finally {
+      meter.hidden = true;
+      still.disabled = film.disabled = false;
+    }
+  });
+  still.onclick = () => { status.className = ""; run(false)(); };
+  film.onclick = () => { status.className = ""; run(true)(); };
+  return el("div", {}, el("div", { className: "render" }, engine, height, still, film), meter, status, result);
 }
 
 // ------------------------------------------------------------------ worlds
@@ -494,8 +691,8 @@ async function openDim(i) {
   const roofed = d.id.includes("nether");
   if ($("slice").checked !== roofed && (roofed || map.roofed)) {
     $("slice").checked = roofed;
-    $("slice-box").hidden = !roofed;
-    $("slice-y").value = $("slice-out").textContent = roofed ? 90 : 40;
+    $("slice-y").value = roofed ? 90 : 40;
+    showSlice();
   }
   map.roofed = roofed;
   map.ceil = $("slice").checked ? $("slice-y").value : "sky";
@@ -509,11 +706,38 @@ async function openDim(i) {
     at = near ? { x: spot[0], z: spot[1], s: 1 } : { x: rx * 512 + 256, z: rz * 512 + 256, s: 0.5 };
   }
   map.markers = state.markers = [];
+  state.places = [];
+  state.placesRead = 0;
   state.scan = null;
   map.open(state.world.info.id, i, regions, at);
   setSelection(null);
   loadMarkers();
+  loadPlaces();
 }
+
+// -------------------------------------------------------------------- tabs
+
+const tabs = [...document.querySelectorAll("[role=tab]")];
+function openTab(t) {
+  for (const o of tabs) {
+    o.setAttribute("aria-selected", o === t);
+    o.tabIndex = o === t ? 0 : -1;
+    $(o.getAttribute("aria-controls")).hidden = o !== t;
+  }
+  // A new page starts at its top, without moving the area above out of sight.
+  $("scroll").scrollTop = Math.min($("scroll").scrollTop, $("area").offsetHeight);
+  localStorage.setItem("quarry:tab", t.id);
+}
+tabs.forEach((t, i) => {
+  t.onclick = () => openTab(t);
+  t.onkeydown = (e) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!step) return;
+    const next = tabs.at((i + step) % tabs.length);
+    openTab(next);
+    next.focus();
+  };
+});
 
 // -------------------------------------------------------------------- goto
 
@@ -521,7 +745,7 @@ const go = (x, z) => { map.view.x = x + 0.5; map.view.z = z + 0.5; map.view.s = 
 function listPlaces() {
   const q = $("goto-text").value.trim().toLowerCase();
   const { x, z } = map.view;
-  const hits = /^[-\d]/.test(q) ? [] : (state.markers ?? [])
+  const hits = /^[-\d]/.test(q) ? [] : map.markers
     .filter((m) => m.label.toLowerCase().includes(q))
     .map((m) => [Math.hypot(m.x - x, m.z - z), m])
     .sort((a, b) => a[0] - b[0]).slice(0, 40);
@@ -560,6 +784,8 @@ addEventListener("resize", drawProfile);
 // ------------------------------------------------------------------- start
 
 setTool("rect");
+openTab($(localStorage.getItem("quarry:tab")) ?? tabs[0]);
+document.fonts.load(`600 13px ${FONT}`).then(() => { map.draw(); drawProfile(); });
 state.preset = "Landscape";
 showOptions();
 (async () => {

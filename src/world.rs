@@ -23,6 +23,18 @@ pub struct Player {
     pub dim: String,
     /// Known only for servers that write it down.
     pub name: Option<String>,
+    /// From the name of their file.
+    #[serde(skip)]
+    pub uuid: Option<String>,
+    #[serde(skip)]
+    pub yaw: f32,
+    #[serde(skip)]
+    pub pitch: f32,
+    /// Armour worn when they left: feet, legs, chest, head; with leather dyes.
+    #[serde(skip)]
+    pub armor: [Option<String>; 4],
+    #[serde(skip)]
+    pub armor_tint: [Option<[u8; 3]>; 4],
 }
 
 #[derive(Clone, Serialize)]
@@ -158,7 +170,7 @@ pub fn discover() -> Vec<WorldInfo> {
     out
 }
 
-fn read_gz(dir: &Store, name: &str) -> Result<Vec<u8>> {
+pub fn read_gz(dir: &Store, name: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let raw = dir
         .read(name)?
@@ -361,8 +373,26 @@ fn dimensions(world: &Store) -> Vec<Dimension> {
 
 /// Where the players were last seen.
 pub fn players(world: &Store) -> Vec<Player> {
-    let read = |t: &Tag| -> Option<Player> {
+    let read = |t: &Tag, file: &str| -> Option<Player> {
         let p = t.get("Pos")?.list();
+        let rot: Vec<f64> = t.get("Rotation").map(Tag::list).unwrap_or(&[]).iter().filter_map(Tag::float).collect();
+        let (mut armor, mut armor_tint): ([Option<String>; 4], [Option<[u8; 3]>; 4]) = Default::default();
+        let mut wear = |slot: usize, item: &Tag| {
+            let (name, tint) = crate::creatures::item_look(&crate::things::owned(item, 0));
+            (armor[slot], armor_tint[slot]) = (name, tint);
+        };
+        for item in t.get("Inventory").map(Tag::list).unwrap_or(&[]) {
+            if let Some(slot @ 100..=103) = item.get("Slot").and_then(Tag::int) {
+                wear(slot as usize - 100, item);
+            }
+        }
+        if let Some(e) = t.get("equipment") {
+            for (i, k) in ["feet", "legs", "chest", "head"].iter().enumerate() {
+                if let Some(item) = e.get(k) {
+                    wear(i, item);
+                }
+            }
+        }
         let dim = match t.get("Dimension") {
             Some(Tag::String(s)) => s.to_string(),
             Some(t) => match t.int() {
@@ -379,6 +409,11 @@ pub fn players(world: &Store) -> Vec<Player> {
                 .path(&["bukkit", "lastKnownName"])
                 .and_then(Tag::str)
                 .map(str::to_string),
+            uuid: file.strip_suffix(".dat").filter(|u| u.len() == 36).map(str::to_string),
+            yaw: rot.first().copied().unwrap_or(0.0) as f32,
+            pitch: rot.get(1).copied().unwrap_or(0.0) as f32,
+            armor,
+            armor_tint,
         })
     };
     let mut out = Vec::new();
@@ -393,7 +428,7 @@ pub fn players(world: &Store) -> Vec<Player> {
             if let Ok(raw) = read_gz(&dir, &f.name)
                 && let Ok(t) = nbt::parse(&raw)
             {
-                out.extend(read(&t));
+                out.extend(read(&t, &f.name));
             }
         }
     }
@@ -401,7 +436,7 @@ pub fn players(world: &Store) -> Vec<Player> {
         && let Ok(raw) = read_gz(world, "level.dat")
         && let Ok(t) = nbt::parse(&raw)
     {
-        out.extend(t.path(&["Data", "Player"]).and_then(read));
+        out.extend(t.path(&["Data", "Player"]).and_then(|p| read(p, "")));
     }
     out
 }

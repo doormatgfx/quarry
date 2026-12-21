@@ -1,6 +1,7 @@
 // The map: tiles, selection drawing and everything the pointer does.
 
-const TAPE = "#ff5c8a";
+export const FONT = '"Red Hat Text", system-ui, sans-serif';
+const BONE = "#ededed", DARK = "#161616";
 const DETAIL = 32; // blocks per close-up tile
 
 export class MapView {
@@ -169,9 +170,9 @@ export class MapView {
     this.tick = (this.tick || 0) + 1;
     this.queue = [];
     g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    g.fillStyle = "#1a1f23";
+    g.fillStyle = "#121212";
     g.fillRect(0, 0, this.w, this.h);
-    this.grid();
+    this.floor();
     if (!this.world) return;
     const s = this.view.s * this.dpr;
     const base = `/api/w/${this.world}/${this.dim}`;
@@ -197,30 +198,27 @@ export class MapView {
     this.drawMarkers();
     this.drawSelection();
   }
-  grid() {
+  // Where nothing has been generated: a quiet checkerboard that shows the scale.
+  floor() {
     const g = this.g;
     let step = 16;
-    while (step * this.view.s < 26) step *= 4;
-    g.strokeStyle = "#232a30";
-    g.lineWidth = 1;
-    g.beginPath();
-    const [x0, z0] = this.toWorld(0, 0);
-    const [x1, z1] = this.toWorld(this.w, this.h);
-    for (let x = Math.ceil(x0 / step) * step; x < x1; x += step) {
-      const p = Math.round(this.toScreen(x, 0)[0]) + 0.5;
-      g.moveTo(p, 0);
-      g.lineTo(p, this.h);
+    while (step * this.view.s < 40) step *= 4;
+    g.fillStyle = "#171717";
+    const [x0, z0] = this.toWorld(0, 0).map((v) => Math.floor(v / step));
+    const [x1, z1] = this.toWorld(this.w, this.h).map((v) => Math.ceil(v / step));
+    for (let i = x0; i < x1; i++) {
+      for (let j = z0; j < z1; j++) {
+        if ((i + j) & 1) continue;
+        const [a, b] = this.toScreen(i * step, j * step).map(Math.round);
+        const [c, d] = this.toScreen((i + 1) * step, (j + 1) * step).map(Math.round);
+        g.fillRect(a, b, c - a, d - b);
+      }
     }
-    for (let z = Math.ceil(z0 / step) * step; z < z1; z += step) {
-      const p = Math.round(this.toScreen(0, z)[1]) + 0.5;
-      g.moveTo(0, p);
-      g.lineTo(this.w, p);
-    }
-    g.stroke();
   }
   chunkLines() {
     const g = this.g;
     g.strokeStyle = "rgb(0 0 0 / .22)";
+    g.lineWidth = 1;
     g.beginPath();
     const [x0, z0] = this.toWorld(0, 0);
     const [x1, z1] = this.toWorld(this.w, this.h);
@@ -240,8 +238,9 @@ export class MapView {
   drawMarkers() {
     const g = this.g;
     this.hits = [];
-    g.font = "12.5px system-ui, sans-serif";
+    g.font = `600 12.5px ${FONT}`;
     g.textBaseline = "middle";
+    g.textAlign = "left";
     const taken = [], written = [];
     for (const m of this.markers) {
       if (m.kind === "structure" && !this.showMarkers) continue;
@@ -259,6 +258,8 @@ export class MapView {
         g.lineTo(x, y + 3);
         g.lineTo(x - 7, y + 7);
         g.closePath();
+      } else if (m.kind === "place") {
+        g.arc(x, y, 4.5 + Math.min(4.5, Math.log10(1 + m.hours) * 2.2), 0, 7);
       } else if (m.kind === "spawn") {
         for (let i = 0; i < 10; i++) {
           const r = i % 2 ? 3.6 : 9, a = (i * Math.PI) / 5 - Math.PI / 2;
@@ -266,23 +267,28 @@ export class MapView {
         }
         g.closePath();
       } else {
-        g.rect(x - 5.5, y - 5.5, 11, 11);
+        const r = hot ? 7 : 5.5;
+        g.roundRect(x - r, y - r, r * 2, r * 2, 3);
       }
-      g.lineWidth = 2;
-      g.strokeStyle = "#14181b";
+      g.lineWidth = hot ? 6 : 4;
+      g.lineJoin = "round";
+      g.strokeStyle = DARK;
       g.stroke();
-      g.fillStyle = hot ? TAPE : m.kind === "structure" ? (m.deep ? "#8fa3b8" : "#f4e9c9") : "#fff";
+      // Things underground are a shade darker than those on the surface.
+      g.fillStyle = hot ? "#fff" : m.deep ? "#9c9c9c" : BONE;
       g.fill();
       this.hits.push([x, y, m]);
-      if (hot || m.kind !== "structure" || this.view.s > 0.9) {
+      if (hot || (m.kind !== "structure" && m.kind !== "place") || this.view.s > (m.kind === "place" ? 0.2 : 0.9)) {
         const w = g.measureText(m.label).width;
         // Leave out names that would cover another one.
-        if (!hot && written.some(([a, b, c]) => Math.abs(b - y) < 19 && x < a + c + 22 && a < x + w + 22)) continue;
+        if (!hot && written.some(([a, b, c]) => Math.abs(b - y) < 24 && x < a + c + 32 && a < x + w + 32)) continue;
         written.push([x, y, w]);
-        g.fillStyle = "rgb(26 31 35 / .86)";
-        g.fillRect(x + 10, y - 9, w + 10, 18);
-        g.fillStyle = "#fff";
-        g.fillText(m.label, x + 15, y + 0.5);
+        g.fillStyle = hot ? BONE : "rgb(22 22 22 / .88)";
+        g.beginPath();
+        g.roundRect(x + 13, y - 11, w + 16, 22, 7);
+        g.fill();
+        g.fillStyle = hot ? DARK : "#f4f4f4";
+        g.fillText(m.label, x + 21, y + 1);
       }
     }
   }
@@ -309,25 +315,25 @@ export class MapView {
     const all = new Path2D();
     all.rect(0, 0, this.w, this.h);
     all.addPath(p);
-    g.fillStyle = "rgb(16 20 23 / .42)";
+    g.fillStyle = "rgb(12 12 12 / .52)";
     g.fill(all, "evenodd");
-    // Survey tape: white underneath, pink dashes on top.
-    g.lineWidth = 4;
+    // White on a dark edge, so it reads on sand and snow as well as on water.
+    g.lineJoin = "round";
+    g.lineWidth = 7;
+    g.strokeStyle = "rgb(12 12 12 / .55)";
+    g.stroke(p);
+    g.lineWidth = 3;
     g.strokeStyle = "#fff";
     g.stroke(p);
-    g.strokeStyle = TAPE;
-    g.setLineDash([9, 9]);
-    g.stroke(p);
-    g.setLineDash([]);
     if (this.draft) return;
     for (const [x, y] of this.handles()) {
-      g.fillStyle = "#fff";
-      g.strokeStyle = "#14181b";
-      g.lineWidth = 1.5;
       g.beginPath();
-      g.rect(x - 5, y - 5, 10, 10);
-      g.fill();
+      g.arc(x, y, 7, 0, 7);
+      g.lineWidth = 4;
+      g.strokeStyle = "rgb(12 12 12 / .55)";
       g.stroke();
+      g.fillStyle = "#fff";
+      g.fill();
     }
   }
   handles() {

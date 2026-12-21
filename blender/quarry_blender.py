@@ -19,7 +19,10 @@ bl_info = {
 import json
 import math
 import os
+import queue
 import sys
+import threading
+import time
 
 import bpy
 import numpy as np
@@ -34,7 +37,27 @@ KNOBS = [
     ("snow", 0.0, 0.0, 1.0, "Cover everything under open sky with snow"),
     ("wetness", 0.0, 0.0, 1.0, "Rain-soaked surfaces and puddles under open sky"),
     ("water", 0.35, 0.0, 1.0, "From flat game water (0) to clear, refracting water (1)"),
+    ("fog", 0.0, 0.0, 1.0, "Mist that hangs low and catches the sunlight"),
+    ("clay", 0.0, 0.0, 1.0, "Everything as one matte clay model"),
+    ("blueprint", 0.0, 0.0, 1.0, "A drawing in white lines on blue"),
+    ("clouds", 0.4, 0.0, 1.0, "How much of the sky the game's flat clouds cover"),
+    ("haze", 0.35, 0.0, 1.0, "Air between the camera and the distance: far things fade towards the sky"),
+    ("bloom", 0.4, 0.0, 2.0, "Glow around the sun, torches, lava and bright glints, as a lens gives"),
+    ("vignette", 0.3, 0.0, 1.0, "Darker corners, which pull the eye to the middle"),
 ]
+FILM = ("haze", "bloom", "vignette")  # knobs of the finished picture, not of the materials
+AIR = FILM + ("clouds",)  # none of these reach the block shader
+
+# One-click styles: knob values, and what else the scene needs for them.
+LOOKS = {
+    "natural": ("Natural", {}),
+    "miniature": ("Miniature", {"dof": True}),
+    "clay": ("Clay model", {"clay": 1.0}),
+    "blueprint": ("Blueprint", {"blueprint": 1.0, "haze": 0.0, "bloom": 0.2, "vignette": 0.0}),
+    "dawn": ("Misty dawn", {"time": 7.1, "fog": 0.42, "clouds": 0.25}),
+    "rain": ("Rain", {"wetness": 0.9, "fog": 0.3, "weather": "rain", "clouds": 1.0, "bloom": 0.3}),
+    "snow": ("Snowfall", {"snow": 1.0, "fog": 0.2, "weather": "snow", "clouds": 1.0, "bloom": 0.3}),
+}
 
 
 def report(p):
@@ -169,7 +192,8 @@ def ensure_controls(scene):
         ctrl = bpy.data.objects.new(CONTROLS, None)
         ctrl.empty_display_type = "SPHERE"
         ctrl.empty_display_size = 1.5
-        for name, default, lo, hi, text in KNOBS:
+    for name, default, lo, hi, text in KNOBS:  # files from older versions lack the newer ones
+        if name not in ctrl:
             ctrl[name] = default
             ctrl.id_properties_ui(name).update(
                 min=lo, max=hi, soft_min=lo, soft_max=hi, default=default, description=text
@@ -181,10 +205,16 @@ def ensure_controls(scene):
 
 def controls_group(scene, ctrl):
     name = CONTROLS
+    outs = [(k[0], F) for k in KNOBS if k[0] != "time" and k[0] not in AIR] + [("ticks", F)]
     if t := bpy.data.node_groups.get(name):
-        return t
-    outs = [(k[0], F) for k in KNOBS if k[0] != "time"] + [("ticks", F)]
-    t, k, _, go = new_group(name, [], outs)
+        have = {s.name for s in t.interface.items_tree}
+        outs = [o for o in outs if o[0] not in have]
+        for n, kind in outs:
+            t.interface.new_socket(n, in_out="OUTPUT", socket_type=kind)
+        k = Nodes(t)
+        go = next(n for n in t.nodes if n.type == "GROUP_OUTPUT").inputs
+    else:
+        t, k, _, go = new_group(name, [], outs)
     for knob, *_ in outs:
         n = k.add("ShaderNodeValue", label=knob)
         if knob == "ticks":
@@ -210,6 +240,39 @@ def flipbook_group(controls):
     frame = k.math("FLOOR", k.math("FLOORED_MODULO", k.math("DIVIDE", now, gi["Ticks"]), gi["Frames"]))
     v = k.math("DIVIDE", k.math("ADD", down, frame), gi["Frames"])
     k.put(go["UV"], k.join(x, k.math("SUBTRACT", 1.0, v), 0.0))
+    return t
+
+
+def turns_group(kind):
+    """Turns or mirrors the texture block by block, as the game does for grass,
+    sand and stone, so that one large face can stand in for many small ones."""
+    name = "Quarry Turns " + kind
+    if t := bpy.data.node_groups.get(name):
+        return t
+    t, k, gi, go = new_group(name, [("UV", V, None)], [("UV", V)])
+    where = k.add("ShaderNodeTexCoord").outputs
+    # The block a point belongs to: half a block in from the face.
+    block = k.vmath("FLOOR", k.vmath("SUBTRACT", where["Object"], k.vmath("SCALE", where["Normal"], scale=0.5)))
+    dice = k.add("ShaderNodeTexWhiteNoise", noise_dimensions="3D")
+    k.put(dice.inputs["Vector"], block)
+    a, b, c = (k.math("GREATER_THAN", v, 0.5) for v in k.split(dice.outputs["Color"]))
+    swap, flip_u, flip_v = {
+        "quarter": (a, b, k.math("ABSOLUTE", k.math("SUBTRACT", a, b))),
+        "flips": (None, a, b),
+        "mirroru": (None, a, None),
+        "mirrorv": (None, None, a),
+        "half": (None, a, a),
+        "any": (a, b, c),
+    }[kind]
+    x, y, _ = k.split(gi["UV"])
+    x, y = (k.math("SUBTRACT", k.math("FRACT", v), 0.5) for v in (x, y))
+    if swap is not None:
+        x, y = k.lerp(swap, x, y), k.lerp(swap, y, x)
+    if flip_u is not None:
+        x = k.math("MULTIPLY", x, k.math("MULTIPLY_ADD", flip_u, -2.0, 1.0))
+    if flip_v is not None:
+        y = k.math("MULTIPLY", y, k.math("MULTIPLY_ADD", flip_v, -2.0, 1.0))
+    k.put(go["UV"], k.join(k.math("ADD", x, 0.5), k.math("ADD", y, 0.5), 0.0))
     return t
 
 
@@ -287,14 +350,19 @@ def block_group(controls):
     flat = k.vmath("SCALE", flat, scale=k.math("SUBTRACT", 1.0, given))
     normal = k.vmath("NORMALIZE", k.vmath("ADD", flat, k.vmath("SCALE", gi["Normal"], scale=given)))
 
+    # Clay: one matte material, so only the shapes speak.
+    solid = k.math("SUBTRACT", 1.0, ctl["clay"])
+    col = k.mix(ctl["clay"], col, (0.56, 0.52, 0.47, 1))
+    rough = k.lerp(ctl["clay"], rough, 0.85)
+
     b = k.add("ShaderNodeBsdfPrincipled")
     k.put(b.inputs["Base Color"], col)
     k.put(b.inputs["Roughness"], rough)
-    k.put(b.inputs["Metallic"], k.math("MULTIPLY", gi["Metallic"], k.math("SUBTRACT", 1.0, snow)))
+    k.put(b.inputs["Metallic"], k.math("MULTIPLY", k.math("MULTIPLY", gi["Metallic"], k.math("SUBTRACT", 1.0, snow)), solid))
     k.put(b.inputs["Specular IOR Level"], k.lerp(wet, 0.25, 0.5))
     k.put(b.inputs["Normal"], normal)
     k.put(b.inputs["Emission Color"], gi["Glow"])
-    k.put(b.inputs["Emission Strength"], k.math("MULTIPLY", gi["Glow Level"], ctl["glow"]))
+    k.put(b.inputs["Emission Strength"], k.math("MULTIPLY", k.math("MULTIPLY", gi["Glow Level"], ctl["glow"]), solid))
     leaf = k.add("ShaderNodeBsdfTranslucent")
     k.put(leaf.inputs["Color"], col)
     k.put(leaf.inputs["Normal"], normal)
@@ -302,8 +370,27 @@ def block_group(controls):
     k.put(m.inputs[0], k.math("MULTIPLY", gi["Leaf"], 0.4))
     k.put(m.inputs[1], b.outputs[0])
     k.put(m.inputs[2], leaf.outputs[0])
-    k.put(go["Shader"], m.outputs[0])
+    k.put(go["Shader"], drawn(k, ctl, m.outputs[0], true_normal, 1.0))
     return t
+
+
+def drawn(k, ctl, shader, normal, lines):
+    """Blueprint: flat blue, with a white line wherever one block ends and the next begins."""
+    where = k.add("ShaderNodeTexCoord").outputs["Object"]
+    off = k.vmath("ABSOLUTE", k.vmath("SUBTRACT", k.vmath("FRACTION", k.vmath("ADD", where, (0.5,) * 3)), (0.5,) * 3))
+    line = 0.0
+    for gap, lies in zip(k.split(off), k.split(k.vmath("ABSOLUTE", normal))):
+        # A face lies in one grid plane; only the other two cross it as lines.
+        edge = k.math("MULTIPLY", k.math("LESS_THAN", gap, 0.04), k.math("LESS_THAN", lies, 0.5))
+        line = k.math("MAXIMUM", line, edge)
+    ink = k.add("ShaderNodeEmission")
+    k.put(ink.inputs[0], k.mix(k.math("MULTIPLY", line, lines), (0.012, 0.06, 0.26, 1), (0.72, 0.87, 1.0, 1)))
+    k.put(ink.inputs[1], 1.0)
+    mix = k.add("ShaderNodeMixShader")
+    k.put(mix.inputs[0], ctl["blueprint"])
+    k.put(mix.inputs[1], shader)
+    k.put(mix.inputs[2], ink.outputs[0])
+    return mix.outputs[0]
 
 
 def water_group(controls):
@@ -360,7 +447,17 @@ def water_group(controls):
     k.put(thin.inputs[0], fresnel.outputs[0])
     k.put(thin.inputs[1], tinted.outputs[0])
     k.put(thin.inputs[2], shine.outputs[0])
-    k.put(go["EEVEE"], blend(thin.outputs[0]))
+    clay = k.add("ShaderNodeBsdfDiffuse")
+    k.put(clay.inputs[0], (0.56, 0.52, 0.47, 1))
+
+    def styled(sh):
+        mix = k.add("ShaderNodeMixShader")
+        k.put(mix.inputs[0], ctl["clay"])
+        k.put(mix.inputs[1], sh)
+        k.put(mix.inputs[2], clay.outputs[0])
+        return drawn(k, ctl, mix.outputs[0], geo.outputs["True Normal"], 0.35)
+
+    k.put(go["EEVEE"], styled(blend(thin.outputs[0])))
 
     # Let sunlight through, or everything under water would be pitch black.
     path = k.add("ShaderNodeLightPath")
@@ -370,7 +467,7 @@ def water_group(controls):
     k.put(out.inputs[0], path.outputs["Is Shadow Ray"])
     k.put(out.inputs[1], blend(real.outputs[0]))
     k.put(out.inputs[2], through.outputs[0])
-    k.put(go["Shader"], out.outputs[0])
+    k.put(go["Shader"], styled(out.outputs[0]))
     return t
 
 
@@ -396,6 +493,7 @@ class Images:
 
 def build_material(m, images, groups):
     mat = bpy.data.materials.new(m["name"])
+    mat["quarry_name"] = m["name"]
     if mat.node_tree is None:
         mat.use_nodes = True
     t = mat.node_tree
@@ -403,6 +501,8 @@ def build_material(m, images, groups):
     k = Nodes(t)
     k.x = -900
     uv = k.add("ShaderNodeUVMap", uv_map="UVMap").outputs[0]
+    if m.get("turns", "no") != "no":
+        uv = k.group(turns_group(m["turns"]), UV=uv).outputs[0]
     if m["frames"] > 1:
         uv = k.group(groups["flipbook"], UV=uv, Frames=float(m["frames"]), Ticks=float(m["frame_ticks"])).outputs[0]
 
@@ -491,7 +591,49 @@ def build_object(o, blob, mats):
     me.polygons.foreach_set("use_smooth", np.zeros(nf, dtype=bool))
     me.update(calc_edges=True)
     me.validate()
-    return bpy.data.objects.new(o["name"], me)
+    ob = bpy.data.objects.new(o["name"], me)
+    ob["quarry_part"] = o["name"]
+    if "shelf" in o and getattr(ob, "cycles", None):
+        # One piece of a large selection. Cycles may leave it out when it is off
+        # camera or far away, once culling is ticked under Render > Simplify.
+        ob.cycles.use_camera_cull = True
+        ob.cycles.use_distance_cull = True
+    if "origin" in o:  # a player, creature or decoration: it turns and moves around its feet
+        ob.location = o["origin"]
+        ob["quarry_kind"] = o.get("kind", "Details")
+    return ob
+
+
+def build_labels(labels, coll, root, camera):
+    """Name tags over players' heads. They face the camera and stay out of renders."""
+    mat = bpy.data.materials.get("Name tag")
+    if mat is None:
+        mat = bpy.data.materials.new("Name tag")
+        mat.diffuse_color = (1, 1, 1, 1)
+        if mat.node_tree is None:
+            mat.use_nodes = True
+        t = mat.node_tree
+        t.nodes.clear()
+        k = Nodes(t)
+        glow = k.add("ShaderNodeEmission")
+        k.put(glow.inputs[0], (1, 1, 1, 1))
+        k.put(glow.inputs[1], 2.0)
+        k.put(k.add("ShaderNodeOutputMaterial").inputs[0], glow.outputs[0])
+    for l in labels:
+        cu = bpy.data.curves.new(l["text"], "FONT")
+        cu.body = l["text"]
+        cu.size = 0.3
+        cu.align_x, cu.align_y = "CENTER", "BOTTOM"
+        cu.materials.append(mat)
+        ob = bpy.data.objects.new(l["text"], cu)
+        ob.location = l["pos"]
+        ob.rotation_euler = (math.pi / 2, 0, 0)
+        ob.parent = root
+        coll.objects.link(ob)
+        if camera:
+            c = ob.constraints.new("COPY_ROTATION")
+            c.target = camera
+    coll.hide_render = True
 
 
 # ------------------------------------------------------------- light and view
@@ -516,24 +658,30 @@ def build_lamps(lights, coll, root, ctrl):
 
 
 HEIGHT = "sin((time - 6) / 12 * pi)"  # of the sun, -1 to 1
+# A low sun is weak. A photographer opens up for it, and so does this.
+LOW = f"(1 + 0.7 * (1 - smoothstep(0.25, 0.9, {HEIGHT})))"
+OVERCAST = "smoothstep(0.7, 1.0, clouds)"  # a closed sky hides the sun
+
+
+SKY = 0.1  # the physical sky is far brighter than a picture wants
 
 
 def build_sky(scene, coll, ctrl):
     for name, color, power, flip in (
-        ("Sun", (1.0, 0.93, 0.82), f"5.0 * smoothstep(-0.12, 0.2, {HEIGHT})", ""),
+        ("Sun", (1.0, 0.93, 0.82), f"6.0 * {LOW} * smoothstep(-0.05, 0.22, {HEIGHT}) * (1 - 0.85 * {OVERCAST})", ""),
         ("Moon", (0.55, 0.68, 1.0), f"1.7 * smoothstep(0.0, 0.35, -{HEIGHT})", "-"),
     ):
         d = bpy.data.lights.new(name, "SUN")
         d.color = color
-        d.angle = math.radians(1.2)
+        d.angle = math.radians(1.5)
         ob = bpy.data.objects.new(name, d)
         coll.objects.link(ob)
         ob.location = (0, 0, 60)
         ob.rotation_euler = (0, 0, 0)
         drive(d, "energy", power, ctrl)
         if not flip:  # golden when it is low
-            drive(d, "color", f"0.5 + 0.43 * smoothstep(0.0, 0.5, {HEIGHT})", ctrl, 1)
-            drive(d, "color", f"0.2 + 0.62 * smoothstep(0.0, 0.5, {HEIGHT})", ctrl, 2)
+            drive(d, "color", f"0.42 + 0.51 * smoothstep(0.0, 0.85, {HEIGHT})", ctrl, 1)
+            drive(d, "color", f"0.14 + 0.68 * smoothstep(0.0, 0.85, {HEIGHT})", ctrl, 2)
         drive(ob, "rotation_euler", f"pi / 2 - max({flip}{HEIGHT}, 0.03) * 1.1", ctrl, 0)
         drive(ob, "rotation_euler", "(12 - time) / 12 * pi" if not flip else "(12 - time) / 12 * pi + pi", ctrl, 2)
 
@@ -549,28 +697,363 @@ def build_sky(scene, coll, ctrl):
         drive(n.outputs[0], "default_value", expr, ctrl)
         return n.outputs[0]
 
-    day = driven(f"smoothstep(-0.12, 0.3, {HEIGHT})")
-    dusk = driven(f"max(0, 1 - abs({HEIGHT} - 0.04) * 4)")
-    z = k.split(k.add("ShaderNodeTexCoord").outputs["Generated"])[2]
-    up = k.math("POWER", k.math("MAXIMUM", z, 0.0), 0.5)
-    top = k.mix(day, (0.016, 0.028, 0.085, 1), (0.13, 0.32, 0.82, 1))
-    low = k.mix(day, (0.045, 0.068, 0.165, 1), (0.58, 0.74, 0.95, 1))
-    top = k.mix(k.math("MULTIPLY", dusk, 0.8), top, (0.17, 0.19, 0.42, 1))
-    low = k.mix(k.math("MULTIPLY", dusk, 0.85), low, (0.95, 0.36, 0.12, 1))
+    def air(vector, disc):
+        """The real sky for where the sun stands: blue overhead, pale at the horizon, red at dusk."""
+        n = k.add("ShaderNodeTexSky")
+        for kind in ("MULTIPLE_SCATTERING", "NISHITA"):
+            try:
+                n.sky_type = kind
+                break
+            except TypeError:
+                pass
+        n.sun_disc = disc
+        if disc:
+            n.sun_size, n.sun_intensity = math.radians(2.4), 0.04
+        drive(n, "sun_elevation", f"max({HEIGHT}, -0.15) * 1.1", ctrl)
+        drive(n, "sun_rotation", "time / 12 * pi", ctrl)
+        k.put(n.inputs[0], vector)
+        return n.outputs[0]
+
+    x, y, z = k.split(k.add("ShaderNodeTexCoord").outputs["Generated"])
+    over = k.math("GREATER_THAN", z, 0.0)
+    seen = k.math("MULTIPLY", k.add("ShaderNodeLightPath").outputs["Is Camera Ray"], over)
+    # Below the horizon the sky repeats, dimmer: light bounced off land and sea that is not there.
+    mirrored = k.join(x, y, k.math("ABSOLUTE", z))
+    ground = k.lerp(k.smooth(z, -0.1, 0.0), 0.3, 1.0)
+    below = air(mirrored, False)
+    grey = k.add("ShaderNodeRGBToBW")
+    k.put(grey.inputs[0], below)
+    below = k.mix(k.math("MULTIPLY", k.math("SUBTRACT", 1.0, over), 0.55), below, grey.outputs[0])
+    light = k.mix(1.0, below, k.join(ground, ground, ground), "MULTIPLY")
+    # Looked at directly it is toned down a little, or the whole horizon burns out to white.
+    sky = k.mix(seen, light, k.mix(1.0, air(k.join(x, y, z), True), (0.7, 0.7, 0.7, 1), "MULTIPLY"))
+
+    # The game's clouds: one flat layer of square puffs, drifting slowly.
+    level = k.math("MAXIMUM", z, 0.03)
+    drift = k.math("ADD", k.math("DIVIDE", x, level), driven("frame / 500"))
+    cell = k.vmath("FLOOR", k.vmath("SCALE", k.join(drift, k.math("DIVIDE", y, level), 0.0), scale=8.0))
+    puff = k.math("GREATER_THAN", k.noise(cell, 0.21, 1.0, 0.4), driven(f"0.74 - 0.36 * clouds - 0.2 * {OVERCAST}"))
+    puff = k.math("MULTIPLY", puff, k.math("MULTIPLY", k.smooth(z, 0.03, 0.2), driven("0.92 * (clouds > 0.001)")))
+    lit = f"(0.5 + 11.0 * smoothstep(-0.12, 0.25, {HEIGHT})) * (1 - 0.62 * {OVERCAST})"
+    cloud = k.join(
+        driven(lit),
+        driven(f"{lit} * (0.6 + 0.4 * smoothstep(0.0, 0.6, {HEIGHT}))"),
+        driven(f"{lit} * (0.42 + 0.58 * smoothstep(0.0, 0.6, {HEIGHT}))"),
+    )
+    sky = k.mix(puff, sky, cloud)
+
+    # Night has no light of its own in that sky: a deep blue, and stars for the camera.
+    night = driven(f"1 - smoothstep(-0.2, 0.08, {HEIGHT})")
+    up = k.math("POWER", k.math("ABSOLUTE", z), 0.5)
+    dark = k.mix(up, (0.45, 0.68, 1.65, 1), (0.16, 0.28, 0.85, 1))
+    stars = k.add("ShaderNodeTexVoronoi")
+    k.put(stars.inputs["Vector"], k.join(x, y, z))
+    k.put(stars.inputs["Scale"], 140.0)
+    spark = k.math("MULTIPLY", k.smooth(stars.outputs["Distance"], 0.07, 0.0), k.math("POWER", k.split(stars.outputs["Color"])[0], 4.0))
+    spark = k.math("MULTIPLY", k.math("MULTIPLY", spark, seen), 60.0)
+    dark = k.mix(1.0, dark, k.join(spark, spark, spark), "ADD")
+    sky = k.mix(night, sky, dark, "ADD")
+
     bg = k.add("ShaderNodeBackground")
-    k.put(bg.inputs[0], k.mix(up, low, top))
-    k.put(bg.inputs[1], 1.0)
+    paper = driven("blueprint")
+    k.put(bg.inputs[0], k.mix(paper, sky, (0.12, 0.6, 2.6, 1)))
+    drive(bg.inputs[1], "default_value", f"{SKY} * {LOW}", ctrl)
     k.put(k.add("ShaderNodeOutputWorld").inputs[0], bg.outputs[0])
     scene.world = world
+
+
+# ---------------------------------------------------------------------- film
+
+
+def build_film(scene, ctrl):
+    """What a lens and the air add to the finished picture: haze, glow and dark corners."""
+    layer = scene.view_layers[0]
+    layer.use_pass_mist = layer.use_pass_z = True
+    t = bpy.data.node_groups.new("Quarry Film", "CompositorNodeTree")
+    t.interface.new_socket("Image", in_out="OUTPUT", socket_type=C)
+    k = Nodes(t)
+
+    def knob(expr, index=-1, node=None):
+        n = node or k.add("ShaderNodeValue")
+        drive(n.outputs[0], "default_value", expr, ctrl, index)
+        return n.outputs[0]
+
+    shot = k.add("CompositorNodeRLayers")
+    shot.scene = scene
+    img = shot.outputs["Image"]
+    mist, depth = shot.outputs.get("Mist"), shot.outputs.get("Depth")
+    if mist is not None and depth is not None:
+        air = k.add("CompositorNodeRGB")
+        # The colour of the horizon at this hour: pale by day, warm when the sun is low, dark at night.
+        for i, (noon, low, dark) in enumerate(((0.62, 0.95, 0.02), (0.74, 0.55, 0.03), (0.92, 0.36, 0.07))):
+            knob(
+                f"lerp(lerp({low}, {noon}, smoothstep(0.05, 0.45, {HEIGHT})), {dark}, 1 - smoothstep(-0.2, 0.08, {HEIGHT}))",
+                i, air,
+            )
+        land = k.math("LESS_THAN", depth, 1.0e6)  # the sky keeps its own colour
+        # Real mist already does this, and its depth is too grainy to paint haze by.
+        thin = knob("haze * max(0, 1 - fog * 25)")
+        img = k.mix(k.math("MULTIPLY", k.math("MULTIPLY", mist, thin), land), img, air.outputs[0])
+
+    glare = k.add("CompositorNodeGlare")
+    for name, value in (
+        ("Type", "Bloom"), ("Quality", "High"), ("Threshold", 2.6), ("Smoothness", 0.3),
+        ("Clamp", True), ("Maximum", 40.0), ("Saturation", 0.9), ("Size", 0.55),
+    ):
+        try:
+            glare.inputs[name].default_value = value
+        except (KeyError, TypeError):
+            pass
+    k.put(glare.inputs["Image"], img)
+    k.put(glare.inputs["Strength"], knob("bloom"))
+    img = glare.outputs["Image"]
+
+    where = k.add("CompositorNodeImageCoordinates")
+    k.put(where.inputs[0], img)
+    reach = k.vmath("LENGTH", k.vmath("SUBTRACT", where.outputs["Normalized"], (0.5, 0.5, 0.0)), out=1)
+    shade = k.math("SUBTRACT", 1.0, k.math("MULTIPLY", k.smooth(reach, 0.3, 0.78), k.math("MULTIPLY", knob("vignette"), 0.75)))
+    img = k.mix(1.0, img, k.join(shade, shade, shade), "MULTIPLY")
+
+    out = k.add("NodeGroupOutput")
+    k.put(out.inputs[0], img)
+    scene.compositing_node_group = t
+    scene.render.use_compositing = True
+    return t
+
+
+def set_haze(scene, root):
+    """Haze starts at the near edge of the land and is full well past the far one."""
+    cam, world = scene.camera, scene.world
+    if cam is None or world is None:
+        return
+    lo, hi = bounds(land_of(root))
+    lo, hi = (np.array(v) * root.scale[0] + np.array(root.location) for v in (lo, hi))
+    mid, reach = (lo + hi) / 2, float(np.hypot(*(hi - lo)[:2])) / 2
+    away = float(np.linalg.norm(np.array(cam.matrix_world.translation) - mid))
+    m = world.mist_settings
+    near = max(0.0, away - reach)  # from far off the land is one thing, and hazes over as one
+    m.start, m.depth, m.falloff = near, max(reach * 2.6, near * 6.0, 60.0), "LINEAR"
+
+
+def corners(o):
+    """Where an object's corners are, seen from the scene's root."""
+    co = np.empty(len(o.data.vertices) * 3, dtype=np.float32)
+    o.data.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3) + np.array(o.location, dtype=np.float32)
+
+
+def box_mesh(name, lo, hi):
+    me = bpy.data.meshes.new(name)
+    x, y, z = zip(lo, hi)
+    verts = [(x[i & 1], y[i >> 1 & 1], z[i >> 2 & 1]) for i in range(8)]
+    faces = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+    me.from_pydata(verts, [], faces)
+    return me
+
+
+def build_mist(coll, root, ctrl, lo, hi):
+    """Air that the fog control fills: thick near the ground, thinning upwards."""
+    wide = max(hi[0] - lo[0], hi[1] - lo[1])
+    pad = wide * 0.35 + 8
+    ob = bpy.data.objects.new("Quarry Mist", box_mesh("Quarry Mist", (lo[0] - pad, lo[1] - pad, lo[2] - 2), (hi[0] + pad, hi[1] + pad, hi[2] + 40)))
+    mat = bpy.data.materials.new("Quarry Mist")
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    t = mat.node_tree
+    t.nodes.clear()
+    k = Nodes(t)
+    amount = k.add("ShaderNodeValue")
+    drive(amount.outputs[0], "default_value", f"fog * {2.6 / max(wide, 16):.5f}", ctrl)
+    height = k.split(k.add("ShaderNodeTexCoord").outputs["Generated"])[2]
+    low = k.math("ADD", k.math("MULTIPLY", k.math("SUBTRACT", 1.0, k.smooth(height, 0.05, 0.7)), 0.85), 0.15)
+    air = k.add("ShaderNodeVolumeScatter")
+    k.put(air.inputs["Color"], (0.93, 0.95, 1.0, 1))
+    k.put(air.inputs["Density"], k.math("MULTIPLY", amount.outputs[0], low))
+    k.put(air.inputs["Anisotropy"], 0.55)
+    k.put(k.add("ShaderNodeOutputMaterial").inputs["Volume"], air.outputs[0])
+    ob.data.materials.append(mat)
+    ob.display_type = "WIRE"
+    ob.hide_select = True
+    ob.parent = root
+    ob["quarry_air"] = "mist"
+    for path in ("hide_render", "hide_viewport"):  # no fog, no cost
+        drive(ob, path, "fog < 0.001", ctrl)
+    coll.objects.link(ob)
+    return ob
+
+
+def weather_group():
+    """Drops or flakes that fall through a box, over and over."""
+    name = "Quarry Weather"
+    if t := bpy.data.node_groups.get(name):
+        return t
+    t = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    t.is_modifier = True
+    t.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    for n, kind, d in (("Count", "NodeSocketInt", 20000), ("Speed", F, 9.0), ("Length", F, 0.7), ("Width", F, 0.012), ("Sway", F, 0.0)):
+        s = t.interface.new_socket(n, in_out="INPUT", socket_type=kind)
+        s.default_value = d
+    t.interface.new_socket("Material", in_out="INPUT", socket_type="NodeSocketMaterial")
+    t.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    k = Nodes(t)
+    gi, go = k.add("NodeGroupInput").outputs, k.add("NodeGroupOutput").inputs
+    box = k.add("GeometryNodeBoundBox")
+    k.put(box.inputs[0], gi["Geometry"])
+    lo, hi = box.outputs["Min"], box.outputs["Max"]
+
+    def random(kind, a, b, seed):
+        n = k.add("FunctionNodeRandomValue", data_type=kind)
+        ins = [s for s in n.inputs if s.enabled and s.name in ("Min", "Max")]
+        k.put(ins[0], a)
+        k.put(ins[1], b)
+        k.put(n.inputs["Seed"], seed)
+        return next(o for o in n.outputs if o.enabled)
+
+    points = k.add("GeometryNodePoints")
+    k.put(points.inputs["Count"], gi["Count"])
+    k.put(points.inputs["Position"], random("FLOAT_VECTOR", lo, hi, 1))
+    x, y, z = k.split(k.add("GeometryNodeInputPosition").outputs[0])
+    top, floor = k.split(hi)[2], k.split(lo)[2]
+    secs = next(o for o in k.add("GeometryNodeInputSceneTime").outputs if o.name == "Seconds")
+    fallen = k.math("ADD", k.math("SUBTRACT", top, z), k.math("MULTIPLY", secs, gi["Speed"]))
+    z = k.math("SUBTRACT", top, k.math("FLOORED_MODULO", fallen, k.math("SUBTRACT", top, floor)))
+    phase = random("FLOAT", 0.0, 6.283, 2)
+    x = k.math("ADD", x, k.math("MULTIPLY", k.math("SINE", k.math("ADD", k.math("MULTIPLY", secs, 0.9), phase)), gi["Sway"]))
+    y = k.math("ADD", y, k.math("MULTIPLY", k.math("COSINE", k.math("ADD", k.math("MULTIPLY", secs, 0.7), phase)), gi["Sway"]))
+    move = k.add("GeometryNodeSetPosition")
+    k.put(move.inputs["Geometry"], points.outputs[0])
+    k.put(move.inputs["Position"], k.join(x, y, z))
+    drop = k.add("GeometryNodeMeshCylinder")
+    k.put(drop.inputs["Vertices"], 4)
+    k.put(drop.inputs["Radius"], gi["Width"])
+    k.put(drop.inputs["Depth"], gi["Length"])
+    many = k.add("GeometryNodeInstanceOnPoints")
+    k.put(many.inputs["Points"], move.outputs[0])
+    k.put(many.inputs["Instance"], drop.outputs["Mesh"])
+    paint = k.add("GeometryNodeSetMaterial")
+    k.put(paint.inputs["Geometry"], many.outputs[0])
+    k.put(paint.inputs["Material"], gi["Material"])
+    k.put(go["Geometry"], paint.outputs[0])
+    return t
+
+
+def weather_material(kind):
+    name = f"Quarry {kind.capitalize()}"
+    if mat := bpy.data.materials.get(name):
+        return mat
+    mat = bpy.data.materials.new(name)
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    t = mat.node_tree
+    t.nodes.clear()
+    k = Nodes(t)
+    lit = k.add("ShaderNodeBsdfPrincipled")
+    k.put(lit.inputs["Base Color"], (0.95, 0.97, 1.0, 1) if kind == "snow" else (0.72, 0.80, 0.92, 1))
+    k.put(lit.inputs["Roughness"], 0.6 if kind == "snow" else 0.1)
+    k.put(lit.inputs["Emission Color"], (0.9, 0.94, 1.0, 1))
+    k.put(lit.inputs["Emission Strength"], 0.35 if kind == "snow" else 0.15)
+    clear = k.add("ShaderNodeBsdfTransparent")
+    mix = k.add("ShaderNodeMixShader")
+    k.put(mix.inputs[0], 0.95 if kind == "snow" else 0.4)
+    k.put(mix.inputs[1], clear.outputs[0])
+    k.put(mix.inputs[2], lit.outputs[0])
+    k.put(k.add("ShaderNodeOutputMaterial").inputs[0], mix.outputs[0])
+    return mat
+
+
+def build_weather(scene, coll, root, kind, lo, hi):
+    old = bpy.data.objects.get("Quarry Weather")
+    if old:
+        bpy.data.objects.remove(old)
+    if kind not in ("rain", "snow"):
+        return None
+    top = hi[2] + 24
+    ob = bpy.data.objects.new("Quarry Weather", box_mesh("Quarry Weather", (lo[0], lo[1], lo[2]), (hi[0], hi[1], top)))
+    ob.parent = root
+    ob.hide_select = True
+    ob["quarry_air"] = kind
+    coll.objects.link(ob)
+    g = weather_group()
+    m = ob.modifiers.new("Weather", "NODES")
+    m.node_group = g
+    room = float((hi[0] - lo[0]) * (hi[1] - lo[1]) * (top - lo[2]))
+    rain = kind == "rain"
+    values = {
+        "Count": int(min(90000, room * (0.035 if rain else 0.05))),
+        "Speed": 11.0 if rain else 1.1,
+        "Length": 0.75 if rain else 0.06,
+        "Width": 0.014 if rain else 0.05,
+        "Sway": 0.0 if rain else 0.35,
+        "Material": weather_material(kind),
+    }
+    ids = {s.name: s.identifier for s in g.interface.items_tree if getattr(s, "in_out", "") == "INPUT"}
+    for n, v in values.items():
+        set_modifier_input(m, ids[n], v)
+    return ob
+
+
+def land_of(root):
+    return [o for o in root.children if o.type == "MESH" and "quarry_air" not in o]
+
+
+def apply_look(scene, look, time=None):
+    """Switch a Quarry scene to one of the ready-made styles."""
+    ctrl = bpy.data.objects.get(CONTROLS)
+    root = next((o for o in scene.objects if "minecraft_location" in o), None)
+    if ctrl is None or root is None or look not in LOOKS:
+        return False
+    want = LOOKS[look][1]
+    for knob in ("fog", "clay", "blueprint", "snow", "wetness"):
+        ctrl[knob] = float(want.get(knob, 0.0))
+    for name, default, *_ in KNOBS:
+        if name in AIR:
+            ctrl[name] = float(want.get(name, default))
+    set_haze(scene, root)
+    if "time" in want or time is not None:
+        ctrl["time"] = float(want.get("time", time))
+    lo, hi = bounds(land_of(root))
+    coll = root.users_collection[0]
+    if "Quarry Mist" not in bpy.data.objects:
+        build_mist(coll, root, ctrl, lo, hi)
+    build_weather(scene, coll, root, want.get("weather"), lo, hi)
+    # Miniature: a sliver of the scene is sharp, as if it were a model on a table.
+    for ob in scene.objects:
+        if ob.type != "CAMERA":
+            continue
+        dof = ob.data.dof
+        dof.use_dof = bool(want.get("dof"))
+        if dof.use_dof:
+            pivot = bpy.data.objects.get("Camera Pivot")
+            if dof.focus_object is None and ob.parent == pivot and pivot is not None:
+                dof.focus_object = pivot
+            reach = dof.focus_distance
+            if dof.focus_object is not None:
+                reach = (ob.matrix_world.translation - dof.focus_object.matrix_world.translation).length or reach
+            dof.aperture_fstop = max(0.002, (ob.data.lens / 1000) ** 2 / (max(reach, 1.0) * 0.0011))
+    vs = scene.view_settings
+    for name in (("AgX - Punchy", "AgX - High Contrast") if want.get("dof") else ("AgX - Medium High Contrast",)):
+        try:
+            vs.look = name
+            break
+        except TypeError:
+            pass
+    ee = scene.eevee
+    far = float((hi - lo).max()) * root.scale[0] * 4 + 200
+    for name, value in (("volumetric_end", far), ("use_volumetric_shadows", True), ("volumetric_samples", 96)):
+        if hasattr(ee, name):
+            setattr(ee, name, value)
+    scene["quarry_look"] = look
+    for o in (ctrl, root):
+        o.update_tag()
+    return True
 
 
 def bounds(objects):
     lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
     for o in objects:
-        co = np.empty(len(o.data.vertices) * 3, dtype=np.float32)
-        o.data.vertices.foreach_get("co", co)
-        co = co.reshape(-1, 3)
-        lo, hi = np.minimum(lo, co.min(0)), np.maximum(hi, co.max(0))
+        co = corners(o)
+        if len(co):
+            lo, hi = np.minimum(lo, co.min(0)), np.maximum(hi, co.max(0))
     return lo, hi
 
 
@@ -579,9 +1062,7 @@ def outline(objects, lo, hi):
     step = max(float((hi - lo).max()) / 64, 1e-6)
     grid = np.zeros(((hi - lo) / step).astype(int) + 2, dtype=bool)
     for o in objects:
-        co = np.empty(len(o.data.vertices) * 3, dtype=np.float32)
-        o.data.vertices.foreach_get("co", co)
-        i = np.rint((co.reshape(-1, 3) - lo) / step).astype(int)
+        i = np.rint((corners(o) - lo) / step).astype(int)
         grid[i[:, 0], i[:, 1], i[:, 2]] = True
     return np.argwhere(grid) * step + lo
 
@@ -641,7 +1122,56 @@ def build_cameras(scene, coll, objects, root, scale, turntable):
         add_turntable(scene, pivot)
 
 
+def build_shots(scene, coll, shots, root, scale, activate, leg=96):
+    """Cameras for the views saved in the preview. Two or more also become a flight between them."""
+    from mathutils import Vector
+
+    def spot(p):
+        return Vector(p) * scale + root.location
+
+    def lens(name, shot):
+        cam = bpy.data.cameras.new(name)
+        cam.sensor_fit = "VERTICAL"
+        cam.angle_y = shot["fov"]
+        reach = (spot(shot["pos"]) - spot(shot["look"])).length
+        cam.clip_start = max(0.05, reach / 2000)
+        cam.clip_end = max(4000.0 * scale, reach * 20)
+        cam.dof.focus_distance = reach
+        ob = bpy.data.objects.new(name, cam)
+        coll.objects.link(ob)
+        return ob
+
+    made = []
+    for i, s in enumerate(shots):
+        ob = lens(f"Shot {i + 1}", s)
+        ob.location = spot(s["pos"])
+        ob.rotation_euler = (ob.location - spot(s["look"])).to_track_quat("Z", "Y").to_euler()
+        made.append(ob)
+    fly = None
+    if len(shots) > 1:
+        fly = lens("Fly-through", shots[0])
+        aim = bpy.data.objects.new("Fly-through Target", None)
+        aim.empty_display_size = 0.5
+        coll.objects.link(aim)
+        for i, s in enumerate(shots):
+            for ob, p in ((fly, s["pos"]), (aim, s["look"])):
+                ob.location = spot(p)
+                ob.keyframe_insert("location", frame=1 + i * leg)
+        track = fly.constraints.new("TRACK_TO")
+        track.target = aim
+        track.track_axis, track.up_axis = "TRACK_NEGATIVE_Z", "UP_Y"
+        fly.data.dof.focus_object = aim
+        if activate:
+            scene.frame_start, scene.frame_end = 1, 1 + (len(shots) - 1) * leg
+            scene.frame_set(1)
+            scene["quarry_animated"] = True
+    if activate and made:
+        scene.camera = fly or made[0]
+    return made
+
+
 def add_turntable(scene, pivot, frames=240):
+    scene["quarry_animated"] = True
     scene.frame_start, scene.frame_end = 1, frames
     pivot.rotation_mode = "XYZ"
     if pivot.animation_data:
@@ -706,6 +1236,7 @@ def add_buildup(scene, objects):
         m.node_group = g
         for n, v in (("Lowest", float(lo[2])), ("Frames per Layer", per)):
             set_modifier_input(m, ids[n], v)
+    scene["quarry_animated"] = True
     scene.frame_start, scene.frame_end = 1, max(scene.frame_end, int(layers * per + 60))
     # Open on the finished build; an empty first frame looks like a failed import.
     scene.frame_set(scene.frame_end)
@@ -755,11 +1286,15 @@ def import_scene(folder, context_scene=None, setup=True):
     if data["use_world_location"]:
         root.location = [v * scale for v in data["world_location"]]
     coll.objects.link(root)
-    objects = []
+    objects, shelves = [], {}
     for i, o in enumerate(data["objects"]):
         ob = build_object(o, blob, mats)
         ob.parent = root
-        coll.objects.link(ob)
+        kind = o.get("kind") or o.get("shelf")
+        if kind and kind not in shelves:
+            shelves[kind] = bpy.data.collections.new(kind)
+            coll.children.link(shelves[kind])
+        (shelves[kind] if kind else coll).objects.link(ob)
         objects.append(ob)
         report(0.35 + 0.45 * (i + 1) / len(data["objects"]))
     if data["lights"]:
@@ -772,9 +1307,183 @@ def import_scene(folder, context_scene=None, setup=True):
         build_sky(scene, studio, ctrl)
         build_cameras(scene, studio, objects, root, scale, data["animation"] == "turntable")
         scene_settings(scene)
-    if data["animation"] == "buildup":
-        add_buildup(scene, objects)
+        if getattr(scene, "compositing_node_group", "") is None:  # never over a compositor of your own
+            build_film(scene, ctrl)
+    if data.get("cameras"):
+        build_shots(scene, studio if setup else coll, data["cameras"], root, scale, setup)
+    if fresh:
+        bpy.context.view_layer.update()  # cameras must know where they stand
+        apply_look(scene, data.get("look", "natural"))
+    if data.get("labels"):
+        tags = bpy.data.collections.new("Name tags")
+        coll.children.link(tags)
+        build_labels(data["labels"], tags, root, scene.camera)
+    if data["animation"] == "buildup":  # the land assembles; whoever lives on it just stands there
+        add_buildup(scene, [o for o in objects if "quarry_kind" not in o])
     return objects
+
+
+def sync_scene(folder, scene):
+    """Swap a Quarry scene's contents for a new selection, in place.
+
+    Cameras, the controls, modifiers and anything changed in the materials stay.
+    """
+    root = next((o for o in scene.objects if "minecraft_location" in o), None)
+    if root is None:
+        return import_scene(folder, scene, setup=True)
+    with open(os.path.join(folder, "scene.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    if data.get("format") != 1:
+        raise ValueError("This scene was written by a newer Quarry; update the add-on.")
+    blob = np.memmap(os.path.join(folder, "mesh.bin"), dtype="u1", mode="r")
+    ctrl = ensure_controls(scene)
+    controls = controls_group(scene, ctrl)
+    groups = {"flipbook": flipbook_group(controls), "block": block_group(controls), "water": water_group(controls)}
+    parts = {o.get("quarry_part", o.name): o for o in land_of(root)}
+    known = {}
+    for ob in parts.values():
+        for m in ob.data.materials:
+            if m is not None:
+                known.setdefault(m.get("quarry_name", m.name), m)
+    images = Images(folder)
+    mats = [known.get(m["name"]) or build_material(m, images, groups) for m in data["materials"]]
+
+    coll = root.users_collection[0]
+    shelves = {c.name.split(".")[0]: c for c in coll.children}
+    stale = dict(parts)
+    objects = []
+    for o in data["objects"]:
+        made = build_object(o, blob, mats)
+        old = stale.pop(o["name"], None)
+        if old is None:
+            made.parent = root
+            kind = o.get("kind") or o.get("shelf")
+            if kind and kind not in shelves:
+                shelves[kind] = bpy.data.collections.new(kind)
+                coll.children.link(shelves[kind])
+            (shelves[kind] if kind else coll).objects.link(made)
+            objects.append(made)
+            continue
+        gone, old.data = old.data, made.data
+        if "origin" in o:
+            old.location = made.location
+        bpy.data.objects.remove(made)
+        if gone.users == 0:
+            bpy.data.meshes.remove(gone)
+        objects.append(old)
+    for ob in stale.values():
+        me = ob.data
+        bpy.data.objects.remove(ob)
+        if me.users == 0:
+            bpy.data.meshes.remove(me)
+
+    def emptied(name):
+        c = shelves.get(name)
+        if c is None:
+            c = bpy.data.collections.new(name)
+            coll.children.link(c)
+        for ob in list(c.objects):
+            bpy.data.objects.remove(ob)
+        return c
+
+    lamps, tags = emptied("Lamps"), emptied("Name tags")
+    build_lamps(data["lights"], lamps, root, ctrl)
+    if data.get("labels"):
+        build_labels(data["labels"], tags, root, scene.camera)
+    root["minecraft_location"] = data["world_location"]
+    # The air around it has to fit the new shape.
+    lo, hi = bounds(land_of(root))
+    for ob in [o for o in root.children if "quarry_air" in o]:
+        kind, home = ob["quarry_air"], ob.users_collection[0]
+        me = ob.data
+        bpy.data.objects.remove(ob)
+        bpy.data.meshes.remove(me)
+        if kind == "mist":
+            build_mist(home, root, ctrl, lo, hi)
+        else:
+            build_weather(scene, home, root, kind, lo, hi)
+    set_haze(scene, root)
+    return objects
+
+
+# ------------------------------------------------------------------ live link
+
+LINK = {"thread": None, "stop": None, "inbox": queue.Queue(), "on": False, "note": "Not connected", "applied": 0}
+
+
+def link_listen(port, name, stop, inbox):
+    """Ask Quarry for news about once a second. Runs beside Blender, never touches it."""
+    import urllib.parse
+    import urllib.request
+
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url = f"http://127.0.0.1:{port}/api/link/poll?" + urllib.parse.urlencode({"file": name})
+    have = None
+    while not stop.is_set():
+        try:
+            with direct.open(url, timeout=3) as r:
+                news = json.load(r)
+            inbox.put(("on", True))
+            if have is None:
+                have = news["rev"]  # whatever was sent before we connected is old news
+            elif news["rev"] != have and news.get("folder"):
+                have = news["rev"]
+                inbox.put(("scene", news["folder"]))
+        except (OSError, ValueError, KeyError):
+            inbox.put(("on", False))
+        stop.wait(0.8)
+
+
+def link_tick():
+    """Blender's own thread: apply what the listener heard."""
+    if LINK["thread"] is None:
+        return None
+    changed = False
+    while True:
+        try:
+            what, value = LINK["inbox"].get_nowait()
+        except queue.Empty:
+            break
+        if what == "on":
+            note = "Connected to Quarry" if value else "Waiting for Quarry to answer"
+            if LINK["on"] != value or (LINK["note"] != note and not LINK["note"].startswith(("Updated", "Could not"))):
+                LINK["on"], LINK["note"], changed = value, note, True
+            continue
+        try:
+            sync_scene(value, bpy.context.scene)
+            LINK["applied"] += 1
+            LINK["note"] = "Updated at " + time.strftime("%H:%M:%S")
+            try:
+                bpy.ops.ed.undo_push(message="Quarry update")
+            except RuntimeError:
+                pass
+        except Exception as e:  # a broken update must not end the link
+            LINK["note"] = f"Could not update: {e}"
+        changed = True
+    if changed and bpy.context.window_manager:
+        for w in bpy.context.window_manager.windows:
+            for area in w.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+    return 0.4
+
+
+def link_start(port=7272):
+    link_stop()
+    LINK["stop"] = threading.Event()
+    LINK["inbox"] = queue.Queue()
+    name = os.path.basename(bpy.data.filepath) or "an unsaved file"
+    LINK["thread"] = threading.Thread(target=link_listen, args=(port, name, LINK["stop"], LINK["inbox"]), daemon=True)
+    LINK["thread"].start()
+    LINK["note"] = "Looking for Quarry"
+    if not bpy.app.timers.is_registered(link_tick):
+        bpy.app.timers.register(link_tick, first_interval=0.4, persistent=True)
+
+
+def link_stop():
+    if LINK["stop"] is not None:
+        LINK["stop"].set()
+    LINK.update(thread=None, stop=None, on=False, note="Not connected")
 
 
 def scene_settings(scene):
@@ -792,6 +1501,8 @@ def scene_settings(scene):
         scene.cycles.transparent_max_bounces = 32
         scene.cycles.samples = 256
         scene.cycles.use_denoising = True
+        scene.cycles.sample_clamp_indirect = 10.0  # no fireflies from lamps in caves
+        scene.cycles.caustics_reflective = scene.cycles.caustics_refractive = False
     vs = scene.view_settings
     try:
         vs.view_transform = "AgX"
@@ -820,6 +1531,10 @@ def prepare_windows(extent):
             sp.shading.use_scene_lights = True
             sp.shading.use_scene_world = True
             sp.region_3d.view_perspective = "CAMERA"
+            try:  # the lens finishing shows through the camera, not while modelling
+                sp.shading.use_compositor = "CAMERA"
+            except (AttributeError, TypeError):
+                pass
 
 
 def main(folder, out):
@@ -836,6 +1551,77 @@ def main(folder, out):
     bpy.context.view_layer.objects.active = ctrl
     report(0.85)
     bpy.ops.wm.save_as_mainfile(filepath=out, compress=True)
+    report(1.0)
+
+
+# --------------------------------------------------------------------- render
+
+
+def use_graphics_card(scene):
+    """Cycles on the graphics card when there is one it can use."""
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        for kind in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"):
+            try:
+                prefs.compute_device_type = kind
+            except TypeError:
+                continue
+            prefs.get_devices()
+            cards = [d for d in prefs.devices if d.type != "CPU"]
+            if cards:
+                for d in prefs.devices:
+                    d.use = d.type != "CPU"
+                scene.cycles.device = "GPU"
+                return
+    except Exception:
+        pass
+
+
+def render(out, opts):
+    """A picture or a film of the file that is open, without Blender's window."""
+    scene = bpy.context.scene
+    r = scene.render
+    height = int(opts.get("height") or 1080) // 2 * 2
+    r.resolution_x, r.resolution_y, r.resolution_percentage = height * 16 // 9 // 2 * 2, height, 100
+    cam = bpy.data.objects.get(opts.get("camera") or "")
+    if cam and cam.type == "CAMERA":
+        scene.camera = cam
+    video = bool(opts.get("video"))
+    if opts.get("engine") == "cycles":
+        r.engine = "CYCLES"
+        scene.cycles.samples = 48 if video else 192
+        use_graphics_card(scene)
+    elif video and hasattr(scene.eevee, "taa_render_samples"):
+        scene.eevee.taa_render_samples = min(scene.eevee.taa_render_samples, 16)
+    r.use_file_extension = False
+    r.filepath = out
+    report(0.02)
+    if not video:
+        if hasattr(r.image_settings, "media_type"):
+            r.image_settings.media_type = "IMAGE"
+        r.image_settings.file_format = "PNG"
+        bpy.ops.render.render(write_still=True)
+    else:
+        if not scene.get("quarry_animated"):  # nothing moves yet: walk around it once
+            pivot = bpy.data.objects.get("Camera Pivot")
+            if pivot is None:
+                raise RuntimeError("Nothing in this file moves, so there is no film to make")
+            scene.camera = bpy.data.objects.get("Camera") or scene.camera
+            add_turntable(scene, pivot, 192)
+        if hasattr(r.image_settings, "media_type"):
+            r.image_settings.media_type = "VIDEO"
+        r.image_settings.file_format = "FFMPEG"
+        r.ffmpeg.format, r.ffmpeg.codec = "MPEG4", "H264"
+        r.ffmpeg.constant_rate_factor = "HIGH"
+        r.ffmpeg.audio_codec = "NONE"
+        r.fps = 24
+        total = scene.frame_end - scene.frame_start + 1
+
+        def tick(sc, *_):
+            report(0.02 + 0.97 * (sc.frame_current - sc.frame_start + 1) / total)
+
+        bpy.app.handlers.render_post.append(tick)
+        bpy.ops.render.render(animation=True)
     report(1.0)
 
 
@@ -907,6 +1693,40 @@ class QUARRY_OT_buildup(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class QUARRY_OT_look(bpy.types.Operator):
+    """Switch the Quarry scene to a ready-made style"""
+
+    bl_idname = "quarry.look"
+    bl_label = "Look"
+    bl_options = {"UNDO"}
+
+    look: bpy.props.EnumProperty(items=[(k, v[0], "") for k, v in LOOKS.items()])
+
+    @classmethod
+    def poll(cls, context):
+        return CONTROLS in bpy.data.objects
+
+    def execute(self, context):
+        if not apply_look(context.scene, self.look):
+            self.report({"ERROR"}, "There is no Quarry scene in this file")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class QUARRY_OT_link(bpy.types.Operator):
+    """Follow Quarry: whatever is sent from its map replaces the scene here, in place"""
+
+    bl_idname = "quarry.link"
+    bl_label = "Connect to Quarry"
+
+    def execute(self, context):
+        if LINK["thread"] is None:
+            link_start(context.window_manager.quarry_port)
+        else:
+            link_stop()
+        return {"FINISHED"}
+
+
 class QUARRY_PT_panel(bpy.types.Panel):
     bl_label = "Quarry"
     bl_space_type = "VIEW_3D"
@@ -917,8 +1737,10 @@ class QUARRY_PT_panel(bpy.types.Panel):
         col = self.layout.column()
         ctrl = bpy.data.objects.get(CONTROLS)
         if ctrl:
+            col.operator_menu_enum(QUARRY_OT_look.bl_idname, "look", text=LOOKS.get(context.scene.get("quarry_look", "natural"), LOOKS["natural"])[0])
             for name, *_ in KNOBS:
-                col.prop(ctrl, f'["{name}"]', text=name.capitalize(), slider=True)
+                if name in ctrl:
+                    col.prop(ctrl, f'["{name}"]', text=name.capitalize(), slider=True)
         else:
             col.label(text="No Quarry scene in this file")
         col.separator()
@@ -926,9 +1748,17 @@ class QUARRY_PT_panel(bpy.types.Panel):
         row = col.row(align=True)
         row.operator(QUARRY_OT_turntable.bl_idname)
         row.operator(QUARRY_OT_buildup.bl_idname)
+        box = self.layout.box()
+        box.label(text="Live link")
+        on = LINK["thread"] is not None
+        box.operator(QUARRY_OT_link.bl_idname, text="Disconnect" if on else "Connect to Quarry", depress=on)
+        if on:
+            box.label(text=LINK["note"], icon="CHECKMARK" if LINK["on"] else "TIME")
+        else:
+            box.prop(context.window_manager, "quarry_port")
 
 
-CLASSES = (QUARRY_OT_import, QUARRY_OT_turntable, QUARRY_OT_buildup, QUARRY_PT_panel)
+CLASSES = (QUARRY_OT_import, QUARRY_OT_turntable, QUARRY_OT_buildup, QUARRY_OT_look, QUARRY_OT_link, QUARRY_PT_panel)
 
 
 def menu(self, context):
@@ -938,17 +1768,26 @@ def menu(self, context):
 def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
+    bpy.types.WindowManager.quarry_port = bpy.props.IntProperty(
+        name="Port", description="Where Quarry is running; it says so when it starts", default=7272, min=1, max=65535
+    )
     bpy.types.TOPBAR_MT_file_import.append(menu)
 
 
 def unregister():
+    link_stop()
     bpy.types.TOPBAR_MT_file_import.remove(menu)
+    del bpy.types.WindowManager.quarry_port
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
 
 
 if __name__ == "__main__":
     if "--" in sys.argv:
-        main(*sys.argv[sys.argv.index("--") + 1 :][:2])
+        rest = sys.argv[sys.argv.index("--") + 1 :]
+        if rest[0] == "--render":
+            render(rest[1], json.loads(rest[2]))
+        else:
+            main(*rest[:2])
     else:
         register()

@@ -235,6 +235,10 @@ impl Registry {
         id
     }
 
+    pub fn state(&self, id: StateId) -> Arc<State> {
+        self.inner.read().states[id as usize].clone()
+    }
+
     pub fn snapshot(&self) -> Vec<Arc<State>> {
         self.inner.read().states.clone()
     }

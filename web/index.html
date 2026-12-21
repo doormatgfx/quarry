@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Quarry</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3l12 6.5v13L16 29 4 22.5v-13z' fill='%23ff5c8a'/%3E%3Cpath d='M16 16l12-6.5v13L16 29z' fill='%23b8335c'/%3E%3Cpath d='M16 16L4 9.5v13L16 29z' fill='%23dd4674'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3l12 6.5L16 16 4 9.5z' fill='%23f0f0f0'/%3E%3Cpath d='M16 16l12-6.5v13L16 29z' fill='%236e6e6e'/%3E%3Cpath d='M16 16L4 9.5v13L16 29z' fill='%23a8a8a8'/%3E%3C/svg%3E">
+<link rel="preload" href="/fonts/RedHatText-Medium.otf" as="font" type="font/otf" crossorigin>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -12,147 +13,193 @@
   <canvas id="map" tabindex="0" aria-label="World map"></canvas>
   <div id="viewer" hidden>
     <canvas id="view3d" tabindex="0" aria-label="3D preview"></canvas>
-    <div id="viewer-info"></div>
-    <button id="viewer-close" class="btn">Back to map</button>
+    <div id="frame" aria-hidden="true"></div>
+    <div id="shots" class="plate">
+      <button id="shot-add" class="btn" title="This view becomes a camera in the Blender file. Save two or more and the camera flies from one to the next">Save this view <kbd>C</kbd></button>
+      <span id="shot-list" role="group" aria-label="Saved views"></span>
+      <button id="shot-play" class="btn" hidden>Play</button>
+    </div>
+    <button id="viewer-close" class="btn floating">Back to map</button>
+    <div id="viewer-info" class="plate"></div>
   </div>
 
   <header id="top">
     <button id="world-btn" class="plate" aria-haspopup="dialog">
-      <img id="world-icon" alt="" width="36" height="36" hidden>
+      <img id="world-icon" alt="" width="40" height="40" hidden>
       <span><strong id="world-name">Choose a world</strong><small id="world-sub"></small></span>
-      <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+      <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6.5l4 4 4-4"/></svg>
     </button>
     <div id="dims" class="seg plate" role="group" aria-label="Dimension"></div>
   </header>
 
-  <div id="tools" class="plate" role="toolbar" aria-label="Map tools">
-    <button data-tool="pan" title="Move the map (H)" aria-label="Move the map"><svg viewBox="0 0 20 20"><path d="M10 2v16M2 10h16M10 2L7.5 4.5M10 2l2.5 2.5M10 18l-2.5-2.5M10 18l2.5-2.5M2 10l2.5-2.5M2 10l2.5 2.5M18 10l-2.5-2.5M18 10l-2.5 2.5"/></svg></button>
-    <button data-tool="rect" title="Select a rectangle (R)" aria-label="Select a rectangle"><svg viewBox="0 0 20 20"><rect x="3" y="4.5" width="14" height="11" stroke-dasharray="3 2"/></svg></button>
-    <button data-tool="circle" title="Select a circle (C)" aria-label="Select a circle"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" stroke-dasharray="3 2"/></svg></button>
-    <button data-tool="lasso" title="Draw around an area (L)" aria-label="Draw around an area"><svg viewBox="0 0 20 20"><path d="M5 15C1 11 3 4 10 4s9 5 6 8-8 3-9 1 2-3 3 0-1 4-3 4" stroke-dasharray="3 2"/></svg></button>
-    <hr>
-    <button id="zoom-in" title="Zoom in (+)" aria-label="Zoom in"><svg viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg></button>
-    <button id="zoom-out" title="Zoom out (-)" aria-label="Zoom out"><svg viewBox="0 0 20 20"><path d="M4 10h12"/></svg></button>
-    <button id="find" title="Go to a place (G)" aria-label="Go to a place"><svg viewBox="0 0 20 20"><circle cx="9" cy="9" r="5"/><path d="M13 13l4 4"/></svg></button>
-  </div>
-
-  <div id="layers" class="plate">
-    <div class="seg" role="group" aria-label="Map style">
-      <button data-style="surface" aria-pressed="true">Surface</button>
-      <button data-style="height">Height</button>
-      <button data-style="biome">Biomes</button>
+  <div id="tools" role="toolbar" aria-label="Map tools">
+    <div class="plate">
+      <button data-tool="pan" title="Move the map (H)" aria-label="Move the map"><svg viewBox="0 0 24 24"><path class="solid" d="M12 2l3.6 4.4H8.4zM12 22l3.6-4.4H8.4zM2 12l4.4-3.6v7.2zM22 12l-4.4-3.6v7.2z"/><path d="M12 6v12M6 12h12"/></svg></button>
+      <button data-tool="rect" title="Select a rectangle (R)" aria-label="Select a rectangle"><svg viewBox="0 0 24 24"><rect class="tone" x="3.5" y="5.5" width="17" height="13" rx="2"/></svg></button>
+      <button data-tool="circle" title="Select a circle (C)" aria-label="Select a circle"><svg viewBox="0 0 24 24"><circle class="tone" cx="12" cy="12" r="8.5"/></svg></button>
+      <button data-tool="lasso" title="Draw around an area (L)" aria-label="Draw around an area"><svg viewBox="0 0 24 24"><path class="tone" d="M5 8.5C7.5 3 14 4.500 17 5.500s4.500 4.500 3 7.500-4.500 2-5 4.500-4 3.500-7 2S3 13 5 8.500z"/></svg></button>
     </div>
-    <label class="check"><input type="checkbox" id="show-structures" checked> Structures</label>
-    <label class="check"><input type="checkbox" id="slice"> Cut away above</label>
-    <span id="slice-box" hidden><input type="range" id="slice-y" min="-64" max="320" value="40" aria-label="Cut height"> <output id="slice-out">40</output></span>
+    <div class="plate">
+      <button id="zoom-in" title="Zoom in (+)" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+      <button id="zoom-out" title="Zoom out (-)" aria-label="Zoom out"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+    </div>
+    <div class="plate">
+      <button id="find" title="Go to a place (G)" aria-label="Go to a place"><svg viewBox="0 0 24 24"><circle class="tone" cx="10.500" cy="10.500" r="6"/><path d="M15.500 15.500L20 20"/></svg></button>
+    </div>
   </div>
 
-  <div id="status" aria-live="off"></div>
+  <div id="dock">
+    <div id="layers">
+      <div class="seg plate" role="group" aria-label="Map style">
+        <button data-style="surface" aria-pressed="true">Surface</button>
+        <button data-style="height" aria-pressed="false">Height</button>
+        <button data-style="biome" aria-pressed="false">Biomes</button>
+        <button data-style="activity" aria-pressed="false" title="Where players have spent their time">Activity</button>
+      </div>
+      <div id="heat" class="plate" hidden><i></i><span>2 min</span><span>1 h</span><span>100 h</span><b id="heat-note"></b></div>
+      <div id="map-options" class="plate">
+        <label class="switch"><span>Structures</span><input type="checkbox" role="switch" id="show-structures" checked></label>
+        <label class="switch"><span>Cut away above</span><input type="checkbox" role="switch" id="slice"></label>
+        <label id="slice-box" class="slide" hidden><span>Height</span><output id="slice-out">40</output><input type="range" id="slice-y" min="-64" max="320" value="40" aria-label="Cut height"></label>
+      </div>
+    </div>
+    <div id="status" class="plate" aria-live="off"></div>
+  </div>
   <div id="toast" role="status"></div>
 </main>
 
 <aside id="panel">
   <div id="scroll">
-    <section>
-      <h2>Selection <span id="sel-size"></span></h2>
-      <p id="sel-empty">Drag a rectangle on the map, or click a structure marker to select it.</p>
+    <section id="area">
+      <h2 id="sel-size">Select an area</h2>
+      <p id="sel-empty">Drag on the map, or click a structure marker. The tools on the left switch between a rectangle, a circle and freehand.</p>
       <div id="sel-body" hidden>
-        <div class="grid3" id="corners">
-          <span></span><span>X</span><span>Z</span>
-          <label for="x0">From</label><input id="x0" type="number"><input id="z0" type="number" aria-label="From Z">
-          <label for="x1">To</label><input id="x1" type="number"><input id="z1" type="number" aria-label="To Z">
-        </div>
-        <label class="check"><input type="checkbox" id="snap"> Snap to chunks</label>
         <div id="profile">
-          <canvas id="profile-canvas" aria-label="Side view of the selection"></canvas>
+          <canvas id="profile-canvas" aria-label="Side view of the selection. Drag the two lines to set the bottom and top"></canvas>
           <div id="profile-msg"></div>
         </div>
-        <div class="row">
-          <label>Bottom <input id="y0" type="number"></label>
-          <label>Top <input id="y1" type="number"></label>
-          <button id="fit" class="btn small">Fit height</button>
+        <div id="corners">
+          <span></span><span>X</span><span>Z</span><span>Height</span>
+          <span>From</span><input id="x0" type="number" aria-label="From X"><input id="z0" type="number" aria-label="From Z"><input id="y0" type="number" aria-label="Bottom height">
+          <span>To</span><input id="x1" type="number" aria-label="To X"><input id="z1" type="number" aria-label="To Z"><input id="y1" type="number" aria-label="Top height">
+        </div>
+        <div id="area-options">
+          <label class="switch"><span>Snap to chunks</span><input type="checkbox" role="switch" id="snap"></label>
+          <button id="fit" class="btn">Fit height</button>
         </div>
       </div>
     </section>
 
-    <section>
-      <h2>Start from</h2>
-      <div id="presets" class="chips" role="group" aria-label="Presets"></div>
-    </section>
+    <div id="tabs" class="seg" role="tablist" aria-label="Export options">
+      <button role="tab" id="tab-blocks" aria-controls="page-blocks">Blocks</button>
+      <button role="tab" id="tab-look" aria-controls="page-look">Look</button>
+      <button role="tab" id="tab-file" aria-controls="page-file">File</button>
+    </div>
 
-    <section>
-      <h2>Keep</h2>
-      <div id="keep" class="chips" role="group" aria-label="Layers to keep"></div>
-      <label class="field">Hide blocks <input id="skip-blocks" type="text" placeholder="short_grass, *_ore" spellcheck="false"></label>
-    </section>
+    <div id="page-blocks" role="tabpanel" aria-labelledby="tab-blocks">
+      <section>
+        <h3>Start from</h3>
+        <div id="presets" class="chips" role="group" aria-label="Presets"></div>
+      </section>
+      <section>
+        <h3>Keep</h3>
+        <div id="keep" role="group" aria-label="Layers to keep"></div>
+        <label class="field"><span>Hide blocks</span><input id="skip-blocks" type="text" placeholder="short_grass, *_ore" spellcheck="false"></label>
+        <label class="switch" title="Asks Mojang for each player's skin and keeps it on this computer. Without it everyone looks like Steve. This is the only thing Quarry ever goes online for"><span>Download players' own skins</span><input type="checkbox" role="switch" id="player_skins"></label>
+      </section>
+      <section>
+        <h3>Caves and edges</h3>
+        <label class="switch"><span>Hide caves nobody can see</span><input type="checkbox" role="switch" id="hide_caves" checked></label>
+        <label class="slide" id="cave-row"><span>Keep openings to</span><output></output><input type="range" id="cave_depth" min="2" max="96" value="24"></label>
+        <label class="switch"><span>Close the cut sides</span><input type="checkbox" role="switch" id="cut_faces" checked></label>
+        <label class="switch"><span>Remove treetops without a trunk</span><input type="checkbox" role="switch" id="tidy_edges" checked></label>
+        <label class="switch"><span>Full leaves, inside and out</span><input type="checkbox" role="switch" id="dense_leaves" checked></label>
+      </section>
+    </div>
 
-    <section>
-      <h2>Geometry</h2>
-      <label class="check"><input type="checkbox" id="hide_caves" checked> Hide caves nobody can see</label>
-      <label class="slide" id="cave-row">Keep openings to <input type="range" id="cave_depth" min="2" max="96" value="24"> <output></output></label>
-      <label class="check"><input type="checkbox" id="cut_faces" checked> Close the cut sides</label>
-      <label class="check"><input type="checkbox" id="tidy_edges" checked> Remove treetops without a trunk</label>
-      <label class="check"><input type="checkbox" id="dense_leaves" checked> Full leaves, inside and out</label>
-      <label class="check" title="Far fewer faces, but blocks can no longer be edited one by one"><input type="checkbox" id="merge"> Merge flat areas into large faces</label>
-      <label class="field">Split into
-        <select id="group">
-          <option value="layers">Layers: terrain, plants, builds…</option>
-          <option value="blocks">One object per block type</option>
-          <option value="chunks">One object per chunk</option>
-          <option value="single">A single object</option>
-        </select>
-      </label>
-    </section>
+    <div id="page-look" role="tabpanel" aria-labelledby="tab-look" hidden>
+      <section>
+        <h3>Style</h3>
+        <div id="looks" role="group" aria-label="Look"></div>
+      </section>
+      <section>
+        <h3>Light and water</h3>
+        <label class="slide"><span>Time of day</span><output></output><input type="range" id="time" min="0" max="24" step="0.25" value="16"></label>
+        <label class="slide"><span>Water</span><output></output><input type="range" id="water" min="0" max="1" step="0.05" value="0.35"></label>
+        <label class="switch"><span>Lamps at torches, lava and other lights</span><input type="checkbox" role="switch" id="lights" checked></label>
+      </section>
+      <section>
+        <h3>Movement</h3>
+        <label class="field"><span>Animation</span>
+          <select id="animation">
+            <option value="none">None</option>
+            <option value="turntable">Turntable camera</option>
+            <option value="buildup">Blocks fly in layer by layer</option>
+          </select>
+        </label>
+      </section>
+      <section id="packs-section" hidden>
+        <h3>Resource packs</h3>
+        <div id="packs"></div>
+      </section>
+    </div>
 
-    <section>
-      <h2>In Blender</h2>
-      <label class="slide">Time of day <input type="range" id="time" min="0" max="24" step="0.25" value="10"> <output></output></label>
-      <label class="slide">Water <input type="range" id="water" min="0" max="1" step="0.05" value="0.35"> <output></output></label>
-      <label class="check"><input type="checkbox" id="lights" checked> Lamps at torches, lava and other lights</label>
-      <label class="field">Animation
-        <select id="animation">
-          <option value="none">None</option>
-          <option value="turntable">Turntable camera</option>
-          <option value="buildup">Blocks fly in layer by layer</option>
-        </select>
-      </label>
-      <label class="check"><input type="checkbox" id="world_coords"> Keep world coordinates</label>
-    </section>
-
-    <section>
-      <h2>Output</h2>
-      <label class="field">Name <input id="name" type="text" spellcheck="false" placeholder="quarry"></label>
-      <label class="field">Folder <input id="out_dir" type="text" spellcheck="false"></label>
-      <label class="check"><input type="checkbox" id="blend" checked> Blender file (.blend)</label>
-      <label class="check"><input type="checkbox" id="glb"> glTF (.glb) for other programs</label>
-      <label class="check"><input type="checkbox" id="raw"> Scene folder for the <a href="/api/addon.zip" download>Blender add-on</a></label>
-      <p id="blender-note" class="note" hidden></p>
-    </section>
-
-    <section id="packs-section" hidden>
-      <h2>Resource packs</h2>
-      <div id="packs"></div>
-    </section>
+    <div id="page-file" role="tabpanel" aria-labelledby="tab-file" hidden>
+      <section>
+        <h3>Save as</h3>
+        <label class="field"><span>Name</span><input id="name" type="text" spellcheck="false" placeholder="quarry"></label>
+        <label class="field"><span>Folder</span><input id="out_dir" type="text" spellcheck="false"></label>
+      </section>
+      <section>
+        <h3>Formats</h3>
+        <label class="switch"><span>Blender file <small>.blend</small></span><input type="checkbox" role="switch" id="blend" checked></label>
+        <label class="switch"><span>For other programs <small>.glb</small></span><input type="checkbox" role="switch" id="glb"></label>
+        <label class="switch"><span>Scene folder for the add-on</span><input type="checkbox" role="switch" id="raw"></label>
+        <p id="blender-note" class="note bad" hidden></p>
+      </section>
+      <section>
+        <h3>Objects</h3>
+        <label class="field"><span>Split into</span>
+          <select id="group">
+            <option value="layers">Layers: terrain, plants, builds…</option>
+            <option value="blocks">One object per block type</option>
+            <option value="chunks">One object per chunk</option>
+            <option value="single">A single object</option>
+          </select>
+        </label>
+        <label class="switch" title="Grass, sand and stone get their random turns from the Blender material instead of from the faces, so whole flat areas become one face. The picture looks the same with far fewer faces. Always on for selections wider than 768 blocks"><span>Merge flat areas into large faces</span><input type="checkbox" role="switch" id="merge"></label>
+        <label class="switch"><span>Keep world coordinates</span><input type="checkbox" role="switch" id="world_coords"></label>
+      </section>
+      <section id="link-hint">
+        <h3>Live link</h3>
+        <p>Send selections straight into an open Blender. Install the <a href="/api/addon.zip" download>Quarry add-on</a>, then press Connect in Blender's Quarry tab.</p>
+      </section>
+    </div>
   </div>
   <footer>
     <div id="job" hidden></div>
+    <div id="link" hidden>
+      <span id="link-note" role="status"></span>
+      <label class="switch" title="Every change to the selection goes straight to Blender"><span>Follow the selection</span><input type="checkbox" role="switch" id="follow"></label>
+      <button id="send" class="btn" disabled>Send to Blender</button>
+    </div>
     <div class="actions">
-      <button id="preview" class="btn" disabled>3D preview</button>
-      <button id="export" class="btn primary" disabled>Export</button>
+      <button id="preview" class="btn large" disabled>3D preview</button>
+      <button id="export" class="btn large primary" disabled>Export</button>
     </div>
   </footer>
 </aside>
 
-<dialog id="worlds">
-  <div class="dialog-head"><h2>Worlds on this computer</h2><button class="btn small" id="worlds-close">Close</button></div>
+<dialog id="worlds" aria-labelledby="worlds-title">
+  <div class="dialog-head"><h2 id="worlds-title">Worlds on this computer</h2><button class="close" id="worlds-close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button></div>
   <div id="world-list"></div>
-  <form id="open-path"><label class="field">World somewhere else <input id="path" type="text" placeholder="/path/to/world or world.zip" spellcheck="false"></label><button class="btn">Open</button></form>
+  <form id="open-path"><label for="path">Somewhere else</label><input id="path" type="text" placeholder="/path/to/world or world.zip" spellcheck="false"><button class="btn">Open</button></form>
 </dialog>
 
-<dialog id="goto">
+<dialog id="goto" aria-labelledby="goto-title">
   <form method="dialog" id="goto-form">
-    <div class="dialog-head"><h2>Go to</h2><button class="btn small" type="button" id="goto-close">Close</button></div>
-    <label class="field">Coordinates or structure <input id="goto-text" type="text" placeholder="120 -300, or village" autocomplete="off" spellcheck="false"></label>
+    <div class="dialog-head"><h2 id="goto-title">Go to</h2><button class="close" type="button" id="goto-close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button></div>
+    <input id="goto-text" type="text" aria-label="Coordinates or structure" placeholder="120 -300, or village" autocomplete="off" spellcheck="false">
     <p id="goto-note" role="status"></p>
     <div id="goto-list"></div>
   </form>

@@ -34,11 +34,14 @@ void main() {
   frag = vec4(c * light, t.a);
 }`;
 
+// Top to bottom, in radians. Blender's cameras are given the same.
+const FOV = 0.75;
+
 export class Viewer {
   constructor(canvas) {
     this.c = canvas;
     this.cam = { yaw: 0.65, pitch: 0.62, dist: 100, at: [0, 0, 0] };
-    this.time = 10;
+    this.time = 16;
     this.bind();
     new ResizeObserver(() => this.draw()).observe(canvas);
   }
@@ -138,7 +141,7 @@ export class Viewer {
     const dir = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
     const eye = at.map((v, i) => v + dir[i] * dist);
     const near = Math.max(0.1, dist / 400), far = dist * 4 + 600;
-    gl.uniformMatrix4fv(this.u.proj, false, mul(persp(0.75, r.width / r.height, near, far), look(eye, at)));
+    gl.uniformMatrix4fv(this.u.proj, false, mul(persp(FOV, r.width / r.height, near, far), look(eye, at)));
     const a = Math.max(Math.abs(h), 0.06) * 1.1, az = ((12 - this.time) / 12) * Math.PI + (h < 0 ? Math.PI : 0);
     gl.uniform3f(this.u.sun, Math.cos(a) * Math.sin(az), Math.sin(a), Math.cos(a) * Math.cos(az));
     gl.uniform3fv(this.u.sunColor, mix([0.1, 0.13, 0.24], mix([0.72, 0.68, 0.6], [0.8, 0.42, 0.2], dusk), day));
@@ -161,6 +164,7 @@ export class Viewer {
     let last = null;
     c.addEventListener("pointerdown", (e) => {
       c.focus({ preventScroll: true });
+      this.stop();
       c.setPointerCapture(e.pointerId);
       last = [e.clientX, e.clientY, e.button || e.shiftKey];
     });
@@ -179,18 +183,73 @@ export class Viewer {
     c.addEventListener("contextmenu", (e) => e.preventDefault());
     c.addEventListener("wheel", (e) => {
       e.preventDefault();
+      this.stop();
       this.cam.dist = Math.min(6000, Math.max(1.5, this.cam.dist * Math.exp(e.deltaY * (e.deltaMode ? 0.05 : 0.0013))));
       this.draw();
     }, { passive: false });
     c.addEventListener("keydown", (e) => {
-      const m = { w: [0, 1], s: [0, -1], a: [-1, 0], d: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      if (key === "c") {
+        e.preventDefault();
+        return c.dispatchEvent(new CustomEvent("saveview"));
+      }
+      const m = { w: [0, 1, 0], s: [0, -1, 0], a: [-1, 0, 0], d: [1, 0, 0], q: [0, 0, -1], e: [0, 0, 1], ArrowUp: [0, 1, 0], ArrowDown: [0, -1, 0], ArrowLeft: [-1, 0, 0], ArrowRight: [1, 0, 0] }[key];
       if (!m) return;
       e.preventDefault();
+      this.stop();
       const s = this.cam.dist * 0.05, { yaw, at } = this.cam;
       at[0] += (m[0] * Math.cos(yaw) - m[1] * Math.sin(yaw)) * s;
+      at[1] += m[2] * s;
       at[2] += (-m[0] * Math.sin(yaw) - m[1] * Math.cos(yaw)) * s;
       this.draw();
     });
+  }
+
+  // Where the camera is and what it looks at, in the world's own coordinates.
+  view() {
+    const { yaw, pitch, dist, at } = this.cam, o = this.head?.origin ?? [0, 0, 0];
+    const dir = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+    // The picture is 16:9. In a narrower window the bright frame is cut from the
+    // middle of the view, so the camera sees less from top to bottom than we do.
+    const r = this.c.getBoundingClientRect(), narrow = Math.min(1, ((r.width / r.height) * 9) / 16);
+    const fov = 2 * Math.atan(Math.tan(FOV / 2) * narrow);
+    return { pos: at.map((v, i) => v + dir[i] * dist + o[i]), look: at.map((v, i) => v + o[i]), fov };
+  }
+  lookFrom(pos, look) {
+    const o = this.head?.origin ?? [0, 0, 0];
+    const d = pos.map((v, i) => v - look[i]), dist = Math.max(Math.hypot(...d), 0.01);
+    this.cam = { yaw: Math.atan2(d[0], d[2]), pitch: Math.asin(d[1] / dist), dist, at: look.map((v, i) => v - o[i]) };
+  }
+  goTo(shot) {
+    this.stop();
+    this.lookFrom(shot.pos, shot.look);
+    this.draw();
+  }
+  // Fly through saved views the way the camera in Blender will.
+  play(shots, seconds, done) {
+    this.stop();
+    const t0 = performance.now(), last = shots.length - 1;
+    const pick = (k, i) => shots[Math.min(last, Math.max(0, i))][k];
+    const curve = (k, i, f) => [0, 1, 2].map((a) => {
+      const [p0, p1, p2, p3] = [-1, 0, 1, 2].map((n) => pick(k, i + n)[a]);
+      return 0.5 * (2 * p1 + (p2 - p0) * f + (2 * p0 - 5 * p1 + 4 * p2 - p3) * f * f + (3 * p1 - p0 - 3 * p2 + p3) * f ** 3);
+    });
+    const step = (now) => {
+      const t = Math.min(last, (now - t0) / 1000 / seconds), i = Math.min(last - 1, Math.floor(t));
+      this.lookFrom(curve("pos", i, t - i), curve("look", i, t - i));
+      this.paint();
+      if (t < last) this.playing = requestAnimationFrame(step);
+      else { this.playing = null; done?.(); }
+    };
+    this.onStop = done;
+    this.playing = requestAnimationFrame(step);
+  }
+  stop() {
+    if (!this.playing) return;
+    cancelAnimationFrame(this.playing);
+    this.playing = null;
+    this.onStop?.();
   }
   // Stand where the whole shape just fills the view.
   fit(data, yaw, pitch) {

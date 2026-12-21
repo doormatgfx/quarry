@@ -2,7 +2,7 @@
 //! Listens on this computer only.
 
 use crate::export::{self, ExportOptions, Output};
-use crate::mesh::{self, MeshOptions, Selection};
+use crate::mesh::{MeshOptions, Selection};
 use crate::session::Session;
 use crate::surface::{SKY, Style};
 use crate::{blender, world};
@@ -24,7 +24,26 @@ use std::sync::Arc;
 struct Job {
     stage: String,
     progress: f32,
-    result: Option<Result<Output, String>>,
+    result: Option<Result<Done, String>>,
+}
+
+/// What a finished job left behind.
+#[derive(Clone)]
+struct Done {
+    /// What the page is told.
+    report: Value,
+    folder: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+impl From<Output> for Done {
+    fn from(o: Output) -> Self {
+        Self {
+            report: serde_json::to_value(&o).unwrap_or_default(),
+            folder: o.folder,
+            files: o.files,
+        }
+    }
 }
 
 struct App {
@@ -35,6 +54,21 @@ struct App {
     exporting: Mutex<()>,
     /// Keeps heavy map work from starving quick requests.
     heavy: tokio::sync::Semaphore,
+    link: Mutex<Link>,
+}
+
+/// The live link: a Blender with the add-on asks here for the newest scene.
+struct Link {
+    /// When the add-on last asked.
+    heard: Option<std::time::Instant>,
+    /// What it has open, as it tells us.
+    file: String,
+    rev: u64,
+    folder: Option<PathBuf>,
+}
+
+fn link_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("quarry").join("link")
 }
 
 type Shared = State<Arc<App>>;
@@ -70,7 +104,15 @@ pub fn serve(port: u16, open: bool, jar: Option<PathBuf>) -> Result<()> {
         jobs: Default::default(),
         exporting: Mutex::new(()),
         heavy: tokio::sync::Semaphore::new(6),
+        link: Mutex::new(Link {
+            heard: None,
+            file: String::new(),
+            // Never a number an add-on still remembers from an earlier run.
+            rev: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs()),
+            folder: None,
+        }),
     });
+    let _ = std::fs::remove_dir_all(link_dir());
     let routes = Router::new()
         .route(
             "/",
@@ -97,6 +139,8 @@ pub fn serve(port: u16, open: bool, jar: Option<PathBuf>) -> Result<()> {
             "/style.css",
             get(|| file("text/css", include_str!("../web/style.css"))),
         )
+        .route("/fonts/{name}", get(font))
+        .route("/looks/{name}", get(look))
         .route("/api/worlds", get(worlds))
         .route("/api/open", post(open_world))
         .route("/api/addon.zip", get(addon))
@@ -109,11 +153,17 @@ pub fn serve(port: u16, open: bool, jar: Option<PathBuf>) -> Result<()> {
         .route("/api/w/{id}/{dim}/detail/{ceil}/{x}/{z}", get(detail))
         .route("/api/w/{id}/{dim}/probe", get(probe))
         .route("/api/w/{id}/{dim}/structures", get(structures))
+        .route("/api/w/{id}/{dim}/places", get(places))
         .route("/api/w/{id}/{dim}/profile", get(profile))
         .route("/api/w/{id}/{dim}/preview", post(preview))
         .route("/api/w/{id}/{dim}/export", post(start_export))
         .route("/api/job/{n}", get(job))
         .route("/api/job/{n}/open/{what}", post(open_result))
+        .route("/api/job/{n}/render", post(start_render))
+        .route("/api/link", get(link_state))
+        .route("/api/link/poll", get(link_poll))
+        .route("/api/w/{id}/{dim}/send", post(start_send))
+        .route("/api/job/{n}/file", get(job_file))
         .layer(middleware::from_fn(guard))
         .with_state(app);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -175,6 +225,43 @@ async fn file(kind: &'static str, body: &'static str) -> Response {
         [
             (header::CONTENT_TYPE, kind),
             (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn font(Path(name): Path<String>) -> Response {
+    let body: &'static [u8] = match name.as_str() {
+        "RedHatText-Regular.otf" => include_bytes!("../web/fonts/RedHatText-Regular.otf"),
+        "RedHatText-Medium.otf" => include_bytes!("../web/fonts/RedHatText-Medium.otf"),
+        "RedHatText-SemiBold.otf" => include_bytes!("../web/fonts/RedHatText-SemiBold.otf"),
+        "RedHatDisplay-SemiBold.otf" => include_bytes!("../web/fonts/RedHatDisplay-SemiBold.otf"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    asset("font/otf", body)
+}
+
+/// One small scene in each of the looks.
+async fn look(Path(name): Path<String>) -> Response {
+    let body: &'static [u8] = match name.as_str() {
+        "natural.jpg" => include_bytes!("../web/looks/natural.jpg"),
+        "miniature.jpg" => include_bytes!("../web/looks/miniature.jpg"),
+        "clay.jpg" => include_bytes!("../web/looks/clay.jpg"),
+        "blueprint.jpg" => include_bytes!("../web/looks/blueprint.jpg"),
+        "dawn.jpg" => include_bytes!("../web/looks/dawn.jpg"),
+        "rain.jpg" => include_bytes!("../web/looks/rain.jpg"),
+        "snow.jpg" => include_bytes!("../web/looks/snow.jpg"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    asset("image/jpeg", body)
+}
+
+fn asset(kind: &'static str, body: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, "max-age=86400"),
         ],
         body,
     )
@@ -312,6 +399,7 @@ async fn tile(
     let style = match style.as_str() {
         "height" => Style::Height,
         "biome" => Style::Biome,
+        "activity" => Style::Activity,
         _ => Style::Surface,
     };
     let ceil = ceiling(&ceil)?;
@@ -378,6 +466,16 @@ async fn structures(
     ))
 }
 
+/// Where players spent their time. Asking starts the reading of the whole dimension.
+async fn places(State(app): Shared, Path((id, dim)): Path<(String, usize)>) -> Reply<Json<Value>> {
+    let s = app.session(&id, dim)?;
+    s.scan_activity(dim);
+    let (list, [scanned, total]) = blocking(move || Ok(s.places(dim))).await?;
+    Ok(Json(
+        json!({ "list": list, "scanned": scanned, "total": total, "range": crate::surface::HEAT_RANGE }),
+    ))
+}
+
 #[derive(Deserialize)]
 struct Rect {
     x0: i32,
@@ -422,8 +520,16 @@ async fn preview(
     let s = app.session(&id, dim)?;
     let _turn = app.heavy.acquire().await?;
     let data = blocking(move || {
-        a.mesh.merge = true; // fewer triangles, same picture
-        let m = mesh::build(&s.reg, &s.info.dimensions[dim].dir, &a.selection, &a.mesh, &|_, _| {})?;
+        // The preview holds everything in memory at once, here and in the browser.
+        let (w, d) = (
+            (a.selection.max[0] - a.selection.min[0] + 1) as i64,
+            (a.selection.max[2] - a.selection.min[2] + 1) as i64,
+        );
+        if w * d > 1_600_000 {
+            bail!("{w} × {d} blocks is too much for a browser preview. The export itself will still work.");
+        }
+        a.mesh.merge = true; // fewer triangles
+        let m = s.mesh(dim, &a.selection, &a.mesh, &|_, _| {})?;
         if m.faces.len() > 6_000_000 {
             bail!(
                 "{:.1} million faces is too much for a browser preview. The export itself will still work.",
@@ -470,9 +576,182 @@ async fn start_export(
         });
         let r = std::panic::catch_unwind(work)
             .unwrap_or_else(|_| Err(anyhow!("the export crashed; see the terminal")));
-        job.lock().result = Some(r.map_err(|e| format!("{e:#}")));
+        job.lock().result = Some(r.map(Done::from).map_err(|e| format!("{e:#}")));
     });
     Ok(Json(json!({ "job": n })))
+}
+
+/// Whether a Blender is listening, for the page.
+async fn link_state(State(app): Shared) -> Json<Value> {
+    let l = app.link.lock();
+    let on = l.heard.is_some_and(|t| t.elapsed().as_secs_f32() < 4.0);
+    Json(json!({ "connected": on, "file": l.file, "rev": l.rev }))
+}
+
+#[derive(Deserialize)]
+struct Poll {
+    #[serde(default)]
+    file: String,
+}
+
+/// The add-on asks this about once a second.
+async fn link_poll(State(app): Shared, Query(q): Query<Poll>) -> Json<Value> {
+    let mut l = app.link.lock();
+    l.heard = Some(std::time::Instant::now());
+    l.file = q.file.chars().take(200).collect();
+    Json(json!({ "rev": l.rev, "folder": l.folder }))
+}
+
+/// Build the selection and hand it to the listening Blender.
+async fn start_send(
+    State(app): Shared,
+    Path((id, dim)): Path<(String, usize)>,
+    Json(a): Json<Ask>,
+) -> Reply<Json<Value>> {
+    let s = app.session(&id, dim)?;
+    if !app.link.lock().heard.is_some_and(|t| t.elapsed().as_secs_f32() < 4.0) {
+        return Err(Fail(anyhow!("No Blender is listening. In Blender, open the Quarry tab in the sidebar and press Connect.")));
+    }
+    let job = Arc::new(Mutex::new(Job {
+        stage: "Waiting".into(),
+        progress: 0.0,
+        result: None,
+    }));
+    let n = {
+        let mut j = app.jobs.lock();
+        j.push(job.clone());
+        j.len() - 1
+    };
+    std::thread::spawn(move || {
+        let _one = app.exporting.lock();
+        let rev = app.link.lock().rev + 1;
+        let dir = link_dir().join(rev.to_string());
+        let work = std::panic::AssertUnwindSafe(|| {
+            s.send(dim, &a.selection, &a.mesh, &a.export, &dir, &|stage, p| {
+                let mut j = job.lock();
+                if j.stage != stage {
+                    j.stage = stage.to_string();
+                }
+                j.progress = p;
+            })
+        });
+        let r = std::panic::catch_unwind(work).unwrap_or_else(|_| Err(anyhow!("building the scene crashed; see the terminal")));
+        if r.is_ok() {
+            let mut l = app.link.lock();
+            // Blender may still be reading the one before; anything older can go.
+            let _ = std::fs::remove_dir_all(link_dir().join((rev - 2).to_string()));
+            l.rev = rev;
+            l.folder = Some(dir.clone());
+        }
+        job.lock().result = Some(
+            r.map(|stats| Done {
+                report: json!({ "sent": true, "stats": stats }),
+                folder: dir.clone(),
+                files: vec![],
+            })
+            .map_err(|e| format!("{e:#}")),
+        );
+    });
+    Ok(Json(json!({ "job": n })))
+}
+
+/// Render the `.blend` of a finished export in the background.
+async fn start_render(
+    State(app): Shared,
+    Path(n): Path<usize>,
+    Json(opts): Json<blender::RenderOptions>,
+) -> Reply<Json<Value>> {
+    let done = match &find_job(&app, n)?.lock().result {
+        Some(Ok(d)) => d.clone(),
+        _ => return Err(Fail(anyhow!("that export has not finished"))),
+    };
+    let blend = done
+        .files
+        .iter()
+        .find(|f| f.extension().is_some_and(|e| e == "blend"))
+        .cloned()
+        .context("Rendering needs the Blender file; tick it under Output and export again")?;
+    let b = blender::find().context("Blender was not found")?;
+    let ext = if opts.video { "mp4" } else { "png" };
+    let stem = blend.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let out = (1..)
+        .map(|i| done.folder.join(format!("{stem} render {i}.{ext}")))
+        .find(|p| !p.exists())
+        .unwrap();
+    let job = Arc::new(Mutex::new(Job {
+        stage: "Waiting".into(),
+        progress: 0.0,
+        result: None,
+    }));
+    let id = {
+        let mut j = app.jobs.lock();
+        j.push(job.clone());
+        j.len() - 1
+    };
+    std::thread::spawn(move || {
+        let _one = app.exporting.lock();
+        let t0 = std::time::Instant::now();
+        let r = blender::render(&b, &blend, &out, &opts, &|stage, p| {
+            let mut j = job.lock();
+            if j.stage != stage {
+                j.stage = stage.to_string();
+            }
+            j.progress = p;
+        });
+        job.lock().result = Some(
+            r.map(|()| Done {
+                report: json!({ "file": out, "video": opts.video, "seconds": t0.elapsed().as_secs_f32() }),
+                folder: done.folder.clone(),
+                files: vec![out.clone()],
+            })
+            .map_err(|e| format!("{e:#}")),
+        );
+    });
+    Ok(Json(json!({ "job": id })))
+}
+
+/// The picture or film a render job made, for showing in the page.
+async fn job_file(State(app): Shared, Path(n): Path<usize>, headers: HeaderMap) -> Reply<Response> {
+    let file = match &find_job(&app, n)?.lock().result {
+        Some(Ok(d)) => d.files.first().cloned(),
+        _ => None,
+    };
+    let file = file.context("nothing to show yet")?;
+    let kind = match file.extension().and_then(|e| e.to_str()) {
+        Some("png") => "image/png",
+        Some("mp4") => "video/mp4",
+        _ => return Err(Fail(anyhow!("that job made no picture"))),
+    };
+    let data = blocking(move || Ok(std::fs::read(&file)?)).await?;
+    let total = data.len();
+    // Players ask for films in pieces so they can jump around in them.
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+        .and_then(|v| v.split_once('-'))
+        .and_then(|(a, b)| {
+            let a: usize = a.parse().ok()?;
+            let b: usize = b.parse().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1));
+            (a <= b).then_some((a, b))
+        });
+    Ok(match range {
+        Some((a, b)) => (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_TYPE, kind.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_RANGE, format!("bytes {a}-{b}/{total}")),
+            ],
+            Body::from(Bytes::from(data[a..=b].to_vec())),
+        )
+            .into_response(),
+        None => (
+            [(header::CONTENT_TYPE, kind.to_string()), (header::ACCEPT_RANGES, "bytes".to_string())],
+            Body::from(Bytes::from(data)),
+        )
+            .into_response(),
+    })
 }
 
 fn find_job(app: &App, n: usize) -> Result<Arc<Mutex<Job>>> {
@@ -487,7 +766,7 @@ async fn job(State(app): Shared, Path(n): Path<usize>) -> Reply<Json<Value>> {
         "progress": j.progress,
         "done": j.result.is_some(),
         "error": j.result.as_ref().and_then(|r| r.as_ref().err()),
-        "output": j.result.as_ref().and_then(|r| r.as_ref().ok()),
+        "output": j.result.as_ref().and_then(|r| r.as_ref().ok()).map(|d| &d.report),
     })))
 }
 

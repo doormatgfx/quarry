@@ -4,7 +4,8 @@ use crate::assets::Assets;
 use crate::blocks::Registry;
 use crate::chunk::{Chunk, Structure};
 use crate::export::{self, ExportOptions, Output};
-use crate::mesh::{MeshOptions, Selection};
+use crate::creatures::Person;
+use crate::mesh::{Extras, MeshOptions, Selection};
 use crate::surface::{self, SIZE, SKY, Style, Surface};
 use crate::world::{self, Dimension, PackChoice, Player, WorldInfo};
 use crate::{area::Area, region};
@@ -60,9 +61,13 @@ pub struct Session {
     surfaces: Mutex<Recent<SurfaceKey, Surface>>,
     thumbs: Mutex<Recent<(SurfaceKey, Style), Vec<u8>>>,
     chunks: Mutex<Recent<(usize, i32, i32), Chunk>>,
+    /// Player seconds per chunk, by region.
+    activity: Mutex<Recent<(usize, i32, i32), Vec<u32>>>,
     structures: Mutex<FxHashMap<usize, FxHashSet<Structure>>>,
     /// Regions read and regions to read, per dimension, once a scan has begun.
     scans: Mutex<FxHashMap<usize, [usize; 2]>>,
+    /// The same for the activity map, which reads far less of each region.
+    activity_scans: Mutex<FxHashMap<usize, [usize; 2]>>,
 }
 
 impl Session {
@@ -105,8 +110,10 @@ impl Session {
             surfaces: Recent::new(48),
             thumbs: Recent::new(6000),
             chunks: Recent::new(600),
+            activity: Recent::new(100_000),
             structures: Default::default(),
             scans: Default::default(),
+            activity_scans: Default::default(),
         })
     }
 
@@ -137,30 +144,41 @@ impl Session {
             .clone()
     }
 
-    fn load_surface(&self, dim: usize, rx: i32, rz: i32, ceil: i32) -> Option<Surface> {
+    /// A region's cache file of one kind, and the stamp that says it is current.
+    fn cache_file(&self, dim: usize, rx: i32, rz: i32, kind: &str) -> Option<(Option<PathBuf>, u64)> {
         let d = &self.info.dimensions[dim];
         let meta = d.dir.stamp(&region::file_name(rx, rz))?;
         let mut h = FxHasher::default();
         (meta, self.reg.assets.fingerprint).hash(&mut h);
-        let stamp = h.finish();
+        let name = format!("{}_{kind}_{rx}_{rz}", d.id.replace([':', '/'], "-"));
+        let file = dirs::cache_dir().map(|c| c.join("quarry").join(&self.info.id).join(name));
+        Some((file, h.finish()))
+    }
+
+    fn load_surface(&self, dim: usize, rx: i32, rz: i32, ceil: i32) -> Option<Surface> {
+        let d = &self.info.dimensions[dim];
         let level = if ceil == SKY {
             "sky".into()
         } else {
             ceil.to_string()
         };
-        let file = dirs::cache_dir().map(|c| {
-            c.join("quarry").join(&self.info.id).join(format!(
-                "{}_{level}_{rx}_{rz}.srf",
-                d.id.replace([':', '/'], "-")
-            ))
-        });
+        let (file, stamp) = self.cache_file(dim, rx, rz, &level)?;
+        let file = file.map(|f| f.with_extension("srf"));
         let cached = file.as_ref().and_then(|f| Surface::load(f, stamp));
         let s = match cached {
             Some(s) => s,
             None => {
-                let s = Surface::render(&self.reg, &d.dir, rx, rz, ceil).ok()??;
+                let mut s = Surface::render(&self.reg, &d.dir, rx, rz, ceil).ok()??;
                 if let Some(f) = &file {
                     s.save(f, stamp);
+                }
+                // The chunks were open anyway, so the activity map comes for free.
+                if let Some(secs) = s.inhabited.take() {
+                    if let Some((Some(f), stamp)) = self.cache_file(dim, rx, rz, "act") {
+                        surface::save_activity(&f.with_extension("act"), stamp, &secs);
+                    }
+                    let slot = self.activity.lock().slot((dim, rx, rz));
+                    let _ = slot.set(Some(Arc::new(secs)));
                 }
                 s
             }
@@ -171,6 +189,85 @@ impl Session {
             .or_default()
             .extend(s.structures.iter().cloned());
         Some(s)
+    }
+
+    /// Player seconds for each chunk of a region.
+    pub fn activity(&self, dim: usize, rx: i32, rz: i32) -> Option<Arc<Vec<u32>>> {
+        let slot = self.activity.lock().slot((dim, rx, rz));
+        slot.get_or_init(|| {
+            let (file, stamp) = self.cache_file(dim, rx, rz, "act")?;
+            let file = file.map(|f| f.with_extension("act"));
+            if let Some(a) = file.as_ref().and_then(|f| surface::load_activity(f, stamp)) {
+                return Some(Arc::new(a));
+            }
+            let a = surface::read_activity(&self.info.dimensions[dim].dir, rx, rz)?;
+            if let Some(f) = &file {
+                surface::save_activity(f, stamp, &a);
+            }
+            Some(Arc::new(a))
+        })
+        .clone()
+    }
+
+    /// A region as a picture in one of the map styles.
+    fn shaded(&self, dim: usize, rx: i32, rz: i32, ceil: i32, style: Style) -> Option<Vec<u8>> {
+        let s = self.surface(dim, rx, rz, ceil)?;
+        let act = (style == Style::Activity)
+            .then(|| self.activity(dim, rx, rz))
+            .flatten();
+        Some(s.shade(style, act.as_ref().map(|a| a.as_slice())))
+    }
+
+    /// The busiest spots among the regions read so far, with how many regions
+    /// have been read of how many.
+    pub fn places(&self, dim: usize) -> (Vec<surface::Place>, [usize; 2]) {
+        let mut secs = FxHashMap::default();
+        let slots: Vec<_> = {
+            let a = self.activity.lock();
+            a.map
+                .iter()
+                .filter(|(k, _)| k.0 == dim)
+                .map(|(k, s)| (*k, s.clone()))
+                .collect()
+        };
+        for ((_, rx, rz), slot) in slots {
+            let Some(Some(a)) = slot.get() else { continue };
+            for (i, &v) in a.iter().enumerate().filter(|(_, v)| **v > 0) {
+                secs.insert((rx * 32 + (i % 32) as i32, rz * 32 + (i / 32) as i32), v);
+            }
+        }
+        let scan = self.activity_scans.lock().get(&dim).copied().unwrap_or_default();
+        (surface::places(&secs, 60), scan)
+    }
+
+    /// Reads the activity of a whole dimension in the background.
+    pub fn scan_activity(self: &Arc<Self>, dim: usize) {
+        {
+            let mut scans = self.activity_scans.lock();
+            if scans.contains_key(&dim) {
+                return;
+            }
+            scans.insert(dim, [0, 0]);
+        }
+        let mut regions = self.regions(dim);
+        let dir = &self.info.dimensions[dim].dir;
+        regions.sort_by_cached_key(|r| dir.place(&region::file_name(r.0, r.1)));
+        self.activity_scans.lock().insert(dim, [0, regions.len()]);
+        let work = Arc::new((AtomicUsize::new(0), regions));
+        for _ in 0..3 {
+            let (me, work) = (Arc::downgrade(self), work.clone());
+            std::thread::spawn(move || {
+                while let Some(&(rx, rz)) = work.1.get(work.0.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(s) = me.upgrade() else { return };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        s.activity(dim, rx, rz)
+                    }));
+                    if let Some(p) = s.activity_scans.lock().get_mut(&dim) {
+                        p[0] += 1;
+                    }
+                }
+            });
+        }
     }
 
     /// Every structure found so far, with how many regions have been read of how many.
@@ -231,8 +328,8 @@ impl Session {
     fn thumb(&self, dim: usize, rx: i32, rz: i32, ceil: i32, style: Style) -> Option<Arc<Vec<u8>>> {
         let slot = self.thumbs.lock().slot(((dim, rx, rz, ceil), style));
         slot.get_or_init(|| {
-            let s = self.surface(dim, rx, rz, ceil)?;
-            Some(Arc::new(surface::shrink(&s.shade(style), SIZE, 4)))
+            let px = self.shaded(dim, rx, rz, ceil, style)?;
+            Some(Arc::new(surface::shrink(&px, SIZE, 4)))
         })
         .clone()
     }
@@ -252,8 +349,7 @@ impl Session {
         let png = |px: &[u8]| crate::assets::encode_png(SIZE as u32, SIZE as u32, px);
         let n = 1i32 << lod;
         if lod == 0 {
-            let s = self.surface(dim, tx, tz, ceil);
-            return (s.map(|s| png(&s.shade(style))), false);
+            return (self.shaded(dim, tx, tz, ceil, style).map(|p| png(&p)), false);
         }
         let began = std::time::Instant::now();
         let sub = SIZE / n as usize;
@@ -263,8 +359,8 @@ impl Session {
             for i in 0..n {
                 let (rx, rz) = (tx * n + i, tz * n + j);
                 let part = if lod == 1 {
-                    self.surface(dim, rx, rz, ceil)
-                        .map(|s| surface::shrink(&s.shade(style), SIZE, 2))
+                    self.shaded(dim, rx, rz, ceil, style)
+                        .map(|p| surface::shrink(&p, SIZE, 2))
                 } else {
                     if began.elapsed().as_millis() > 500 {
                         let key = ((dim, rx, rz, ceil), style);
@@ -332,6 +428,7 @@ impl Session {
             &self.info.dimensions[dim].dir,
             [x0, z0, x1, z1],
             i32::MIN / 2,
+            false,
             &|_| {},
         )?;
         let Some((lo, hi)) = area.range() else {
@@ -411,6 +508,88 @@ impl Session {
         })
     }
 
+    /// The players last seen in a dimension and inside a selection, dressed as
+    /// they were. `online` allows looking their skins up at Mojang.
+    pub fn people(&self, dim: &str, sel: &Selection, online: bool) -> Vec<Person> {
+        let inside = |p: &[f64; 3]| (0..3).all(|i| p[i] >= sel.min[i].min(sel.max[i]) as f64 - 1.0 && p[i] <= sel.min[i].max(sel.max[i]) as f64 + 2.0);
+        let here: Vec<_> = self.players.iter().filter(|p| p.dim == dim && inside(&p.pos)).take(200).collect();
+        use rayon::prelude::*;
+        here.par_iter()
+            .map(|p| {
+                let skin = p.uuid.as_deref().and_then(|u| crate::skins::get(u, online));
+                let name = p.name.clone().or(skin.as_ref().and_then(|s| s.name.clone()));
+                let skin = skin.and_then(|s| {
+                    let id = format!("quarry:skin/{}", p.uuid.as_deref().unwrap_or_default());
+                    let t = self.reg.assets.made(&id, || Some((64, 64, s.rgba)));
+                    (t != crate::assets::MISSING).then_some((t, s.slim))
+                });
+                Person {
+                    name,
+                    pos: p.pos,
+                    yaw: p.yaw,
+                    pitch: p.pitch,
+                    skin,
+                    armor: p.armor.clone(),
+                    armor_tint: p.armor_tint,
+                }
+            })
+            .collect()
+    }
+
+    /// The pixels of a filled map, as colour numbers.
+    pub fn map_colors(&self, n: i64) -> Option<Vec<u8>> {
+        let raw = world::read_gz(&self.info.store.join("data"), &format!("map_{n}.dat")).ok()?;
+        let t = crate::nbt::parse(&raw).ok()?;
+        match t.path(&["data", "colors"])? {
+            crate::nbt::Tag::ByteArray(b) => Some(b.to_vec()),
+            _ => None,
+        }
+    }
+
+    /// A mesh of a selection with everything this world knows about it.
+    pub fn mesh(
+        &self,
+        dim: usize,
+        sel: &Selection,
+        mo: &MeshOptions,
+        progress: &(dyn Fn(&str, f32) + Sync),
+    ) -> Result<crate::mesh::Mesh> {
+        let d = &self.info.dimensions[dim];
+        let people = if mo.skip_layers.iter().any(|l| l.eq_ignore_ascii_case("players")) {
+            vec![]
+        } else {
+            self.people(&d.id, sel, mo.player_skins)
+        };
+        let extras = Extras {
+            people: &people,
+            map: &|n| self.map_colors(n),
+        };
+        crate::mesh::build(&self.reg, &d.dir, sel, mo, &extras, progress)
+    }
+
+    /// As `mesh`, but the faces are handed to `sink` tile by tile, so a
+    /// selection of any size fits in memory.
+    pub fn mesh_tiles(
+        &self,
+        dim: usize,
+        sel: &Selection,
+        mo: &MeshOptions,
+        progress: &(dyn Fn(&str, f32) + Sync),
+        sink: &mut crate::mesh::Sink,
+    ) -> Result<crate::mesh::Mesh> {
+        let d = &self.info.dimensions[dim];
+        let people = if mo.skip_layers.iter().any(|l| l.eq_ignore_ascii_case("players")) {
+            vec![]
+        } else {
+            self.people(&d.id, sel, mo.player_skins)
+        };
+        let extras = Extras {
+            people: &people,
+            map: &|n| self.map_colors(n),
+        };
+        crate::mesh::build_tiles(&self.reg, &d.dir, sel, mo, &extras, progress, sink)
+    }
+
     pub fn export(
         &self,
         dim: &str,
@@ -419,7 +598,7 @@ impl Session {
         eo: &ExportOptions,
         progress: &(dyn Fn(&str, f32) + Sync),
     ) -> Result<Output> {
-        let (_, d) = self.dim(dim)?;
+        let (i, d) = self.dim(dim)?;
         let source = serde_json::json!({
             "world": self.info.name,
             "version": self.info.version,
@@ -427,7 +606,35 @@ impl Session {
             "min": sel.min,
             "max": sel.max,
         });
-        export::run(&self.reg, &d.dir, sel, mo, eo, source, progress)
+        let mut mo = mo.clone();
+        mo.merge |= !eo.glb && crate::mesh::in_pieces(sel);
+        export::run_tiles(&self.reg, eo, source, progress, &mut |sink| {
+            self.mesh_tiles(i, sel, &mo, progress, sink)
+        })
+    }
+
+    /// Write just the scene folder, for the live link.
+    pub fn send(
+        &self,
+        dim: usize,
+        sel: &Selection,
+        mo: &MeshOptions,
+        eo: &ExportOptions,
+        dir: &std::path::Path,
+        progress: &(dyn Fn(&str, f32) + Sync),
+    ) -> Result<crate::mesh::Stats> {
+        let source = serde_json::json!({
+            "world": self.info.name,
+            "version": self.info.version,
+            "dimension": self.info.dimensions[dim].id,
+            "min": sel.min,
+            "max": sel.max,
+        });
+        let mut mo = mo.clone();
+        mo.merge |= crate::mesh::in_pieces(sel);
+        export::scene_only(&self.reg, eo, dir, source, &mut |sink| {
+            self.mesh_tiles(dim, sel, &mo, progress, sink)
+        })
     }
 }
 
