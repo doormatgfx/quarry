@@ -715,7 +715,7 @@ function jobDone(n, o) {
   });
   const kids = [
     el("strong", { textContent: `Exported in ${o.seconds.toFixed(1)} s` }),
-    el("p", { textContent: `${fmt(o.stats.faces)} faces, ${o.materials} materials, ${o.objects} objects${o.lights ? `, ${Math.min(400, o.lights)} lamps` : ""}${living(o.stats)}` }),
+    el("p", { textContent: `${fmt(o.stats.faces)} faces, ${o.materials} materials, ${o.objects} objects${o.lights ? `, ${fmt(o.lights)} lamps` : ""}${living(o.stats)}` }),
     el("p", { textContent: o.folder }),
   ];
   if (o.stats.missing_chunks) kids.push(el("p", { textContent: `${fmt(o.stats.missing_chunks)} chunks here are not generated yet and were left empty.` }));

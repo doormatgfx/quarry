@@ -11,7 +11,7 @@ use crate::blocks::{
 use crate::chunk::Blocks;
 use crate::creatures::{self, CFace, Figure, Maker, Person, SignText};
 use crate::grid::{Frame, Grid, bits_from, neighbours};
-use crate::model::{DIRS, Mask, Quad, Tint, V3, face_axes, opposite};
+use crate::model::{DIRS, Mask, Quad, Tint, V3, cross, face_axes, opposite, sub};
 pub use crate::model::{Plant, Surface, Turns};
 use crate::store::Store;
 use anyhow::{Result, bail};
@@ -116,6 +116,9 @@ pub struct Light {
     pub level: u8,
     /// How many light-giving blocks were joined into this one.
     pub count: u32,
+    /// How far around `pos` it glows.
+    pub size: f32,
+    pub lava: bool,
 }
 
 /// Where a mob, player or decoration stands, for the object made from it.
@@ -1048,7 +1051,7 @@ pub fn build_tiles(
                 }
             });
             out.faces.extend(parts.into_iter().map(|p| p.faces).filter(|f| !f.is_empty()));
-            out.lights.extend(cluster_lights(&sc, light_blocks));
+            out.lights.extend(lamps(&sc, light_blocks));
             add_figures(&sc, &maker, extras, &wants, &mut out, &mut mat_ix, &mut group_ix, &mut tally);
             drop(sc);
             let faces = std::mem::take(&mut out.faces);
@@ -1062,11 +1065,11 @@ pub fn build_tiles(
     if !found {
         bail!("there is nothing generated in that area yet");
     }
-    out.lights.sort_by(|a, b| {
-        (b.level, b.count)
-            .cmp(&(a.level, a.count))
-            .then(a.pos.partial_cmp(&b.pos).unwrap())
-    });
+    // Lava is everywhere underground. On a count of its own it cannot take the
+    // place of a torch or lantern that somebody put up.
+    let (lava, placed): (Vec<_>, Vec<_>) = std::mem::take(&mut out.lights).into_iter().partition(|l| l.lava);
+    out.lights = fewer_lights(placed, 2000);
+    out.lights.extend(fewer_lights(lava, 200));
     out.stats.faces = total;
     out.stats.unsupported = unsupported.into_iter().collect();
     out.stats
@@ -2200,57 +2203,121 @@ fn fluid_faces(
     joined
 }
 
-/// One lamp per cluster of nearby light blocks of the same kind.
-fn cluster_lights(sc: &Scene, blocks: Vec<([i32; 3], StateId)>) -> Vec<Light> {
-    let mut cells: FxHashMap<([i32; 3], &str), (Vec<[i32; 3]>, StateId)> = FxHashMap::default();
+/// A lamp for every light. Only blocks that touch and light up as a whole, like
+/// a ceiling of glowstone, share one, and lava has one for every 16 blocks.
+fn lamps(sc: &Scene, blocks: Vec<([i32; 3], StateId)>) -> Vec<Light> {
+    let mut shines: FxHashMap<StateId, Shine> = FxHashMap::default();
+    let mut cells: FxHashMap<([i32; 3], &str), Vec<([i32; 3], StateId)>> = FxHashMap::default();
+    let mut out = vec![];
+    let mut add = |ps: &[([i32; 3], StateId)], count: usize| {
+        let mid: [f32; 3] = std::array::from_fn(|i| ps.iter().map(|(p, _)| p[i] as f32).sum::<f32>() / ps.len() as f32);
+        // At one of the blocks, as halfway between two there may be a wall.
+        let away = |p: &[i32; 3]| (0..3).map(|i| (p[i] as f32 - mid[i]).powi(2)).sum::<f32>();
+        let &(p, s) = ps.iter().min_by(|a, b| away(&a.0).total_cmp(&away(&b.0)).then(a.0.cmp(&b.0))).unwrap();
+        let shine = shines.entry(s).or_insert_with(|| shine(sc, s));
+        let lava = sc.baked[s as usize].category == Category::Lava;
+        let grown = (count as f32).cbrt();
+        out.push(Light {
+            // Above lava, or its banks would stay dark.
+            pos: std::array::from_fn(|i| (p[i] - sc.min[i]) as f32 + if lava { [0.5, 1.4, 0.5][i] } else { shine.at[i] }),
+            color: shine.color,
+            level: sc.baked[s as usize].emit,
+            count: count as u32,
+            size: (shine.size * grown).min(1.0),
+            lava,
+        });
+    };
     for (p, s) in blocks {
-        let cell = p.map(|v| v.div_euclid(4));
-        let e = cells
-            .entry((cell, sc.area.states[s as usize].short()))
-            .or_insert((vec![], s));
-        e.0.push(p);
+        let b = sc.baked[s as usize];
+        let name = sc.area.states[s as usize].short();
+        let cell = if b.category == Category::Lava {
+            16
+        } else if b.solid_cube || name.ends_with("fire") || name.ends_with("portal") {
+            4
+        } else {
+            add(&[(p, s)], 1);
+            continue;
+        };
+        cells.entry((p.map(|v| v.div_euclid(cell)), name)).or_default().push((p, s));
     }
-    let mut colors: FxHashMap<StateId, [f32; 3]> = FxHashMap::default();
-    let mut out: Vec<Light> = cells
-        .into_values()
-        .map(|(ps, s)| {
-            let n = ps.len() as f32;
-            let mut pos = [0.0; 3];
-            for p in &ps {
-                for i in 0..3 {
-                    pos[i] += ((p[i] - sc.min[i]) as f32 + if i == 1 { 0.7 } else { 0.5 }) / n;
-                }
+    for (_, mut left) in cells {
+        if sc.baked[left[0].1 as usize].category == Category::Lava {
+            // Those with more lava on top are no place for a lamp.
+            let all: rustc_hash::FxHashSet<[i32; 3]> = left.iter().map(|l| l.0).collect();
+            left.retain(|(p, _)| !all.contains(&[p[0], p[1] + 1, p[2]]));
+            add(&left, all.len());
+            continue;
+        }
+        left.sort_unstable();
+        while let Some(first) = left.pop() {
+            let (mut group, mut i) = (vec![first], 0);
+            while i < group.len() {
+                let q = group[i].0;
+                let (near, far) = left.into_iter().partition(|(p, _)| (0..3).all(|k| (p[k] - q[k]).abs() <= 1));
+                let near: Vec<_> = near;
+                group.extend(near);
+                left = far;
+                i += 1;
             }
-            let color = *colors.entry(s).or_insert_with(|| glow_color(sc, s));
-            Light {
-                pos,
-                color,
-                level: sc.baked[s as usize].emit,
-                count: ps.len() as u32,
-            }
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        (b.level, b.count)
-            .cmp(&(a.level, a.count))
-            .then(a.pos.partial_cmp(&b.pos).unwrap())
-    });
+            add(&group, group.len());
+        }
+    }
     out
 }
 
-/// Average colour of the bright texels of a light-giving block.
-fn glow_color(sc: &Scene, s: StateId) -> [f32; 3] {
+/// Joins lamps of the same kind until no more than `most` are left: the ones
+/// closest together first, and where most of them stand.
+fn fewer_lights(mut lights: Vec<Light>, most: usize) -> Vec<Light> {
+    let key = |l: &Light| (l.pos.map(f32::to_bits), l.color.map(f32::to_bits), l.level);
+    lights.sort_by_key(key);
+    let mut cell = 4.0;
+    while lights.len() > most && cell < 1e5 {
+        let mut cells: FxHashMap<_, Vec<Light>> = FxHashMap::default();
+        for l in lights.drain(..) {
+            let at = l.pos.map(|v| (v / cell).floor() as i32);
+            cells.entry((at, l.color.map(f32::to_bits), l.level)).or_default().push(l);
+        }
+        let mut cells: Vec<_> = cells.into_iter().collect();
+        cells.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+        let mut total: usize = cells.iter().map(|c| c.1.len()).sum();
+        for (_, ls) in cells {
+            if total <= most || ls.len() == 1 {
+                lights.extend(ls);
+                continue;
+            }
+            total -= ls.len() - 1;
+            let count: u32 = ls.iter().map(|l| l.count).sum();
+            let mid: V3 = std::array::from_fn(|i| ls.iter().map(|l| l.pos[i] * l.count as f32).sum::<f32>() / count as f32);
+            let away = |l: &Light| (0..3).map(|i| (l.pos[i] - mid[i]).powi(2)).sum::<f32>();
+            let best = ls.into_iter().min_by(|a, b| away(a).total_cmp(&away(b))).unwrap();
+            lights.push(Light { count, ..best });
+        }
+        lights.sort_by_key(key);
+        cell *= 2.0;
+    }
+    lights
+}
+
+/// What the light of a block looks like.
+struct Shine {
+    color: [f32; 3],
+    /// The middle of what glows, such as the flame of a torch.
+    at: V3,
+    size: f32,
+}
+
+fn shine(sc: &Scene, s: StateId) -> Shine {
     let b = sc.baked[s as usize];
-    // Always in the same order, so that the sum comes out the same every time.
+    // Always in the same order, so that the sums come out the same every time.
     let mut tex: Vec<TexId> = vec![];
-    let quads = b.parts.iter().flat_map(|p| p.choices[0].1.iter().map(|q| q.tex));
-    for t in quads.chain((b.category == Category::Lava).then_some(sc.fluids[2])) {
+    let quads = || b.parts.iter().flat_map(|p| p.choices[0].1.iter());
+    for t in quads().map(|q| q.tex).chain((b.category == Category::Lava).then_some(sc.fluids[2])) {
         if !tex.contains(&t) {
             tex.push(t);
         }
     }
     let (mut sum, mut w) = ([0.0f32; 3], 1e-6f32);
-    for t in tex {
+    for &t in &tex {
         let t = sc.reg.assets.tex(t);
         for p in t.rgba.chunks_exact(4) {
             let g = glow_weight([p[0], p[1], p[2], p[3]]);
@@ -2262,7 +2329,34 @@ fn glow_color(sc: &Scene, s: StateId) -> [f32; 3] {
     }
     let c = sum.map(|v| v / w);
     let m = c.iter().cloned().fold(0.05, f32::max);
-    c.map(|v| v / m)
+    // Look at 8 × 8 points of every face to see where it glows.
+    let mut spots: Vec<(V3, f32)> = vec![];
+    for q in quads() {
+        let t = sc.reg.assets.tex(q.tex);
+        let area = {
+            let n = cross(sub(q.p[1], q.p[0]), sub(q.p[3], q.p[0]));
+            (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        };
+        for k in 0..64 {
+            let (u, v) = ((k % 8) as f32 / 8.0 + 0.0625, (k / 8) as f32 / 8.0 + 0.0625);
+            let part = [(1.0 - u) * (1.0 - v), u * (1.0 - v), u * v, (1.0 - u) * v];
+            let uv: [f32; 2] = std::array::from_fn(|i| (0..4).map(|c| q.uv[c][i] * part[c]).sum());
+            let [x, y] = [(uv[0], t.w), (uv[1], t.h)].map(|(f, n)| ((f.rem_euclid(1.0) * n as f32) as u32).min(n - 1));
+            let i = (y * t.w + x) as usize * 4;
+            let g = t.rgba.get(i..i + 4).map_or(0.0, |p| glow_weight([p[0], p[1], p[2], p[3]]));
+            if g > 0.0 {
+                spots.push((std::array::from_fn(|i| (0..4).map(|c| q.p[c][i] * part[c]).sum()), g * area));
+            }
+        }
+    }
+    let all: f32 = spots.iter().map(|s| s.1).sum();
+    let (mut at, mut size) = ([0.5; 3], 0.4);
+    if all > 1e-6 && !b.solid_cube {
+        at = std::array::from_fn(|i| spots.iter().map(|(p, g)| p[i] * g).sum::<f32>() / all);
+        let far: f32 = spots.iter().map(|(p, g)| (0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f32>() * g).sum();
+        size = (far / all).sqrt().clamp(0.06, 0.4);
+    }
+    Shine { color: c.map(|v| v / m), at, size }
 }
 
 /// How strongly one texel of a light block glows. Torches have sticks and lit
@@ -2292,6 +2386,22 @@ mod tests {
         assert!(glob("*glass*", "red_stained_glass_pane"));
         assert!(glob("stone", "stone") && !glob("stone", "stone_bricks"));
         assert!(!glob("*_ore", "ore_washer"));
+    }
+
+    #[test]
+    fn fewer_lights_keep_all_the_light() {
+        let lamp = |x: f32, level: u8| Light { pos: [x, 0.5, 0.5], color: [1.0; 3], level, count: 1, size: 0.1, lava: false };
+        // Twenty torches on a row, a lonely one far off, and a lamp of another kind among them.
+        let row: Vec<Light> = (0..20).map(|i| lamp(i as f32 + 0.5, 14)).chain([lamp(900.5, 14), lamp(3.5, 7)]).collect();
+        assert_eq!(fewer_lights(row.clone(), 100).len(), 22);
+        let few = fewer_lights(row.clone(), 8);
+        assert!(few.len() <= 8);
+        assert_eq!(few.iter().map(|l| l.count).sum::<u32>(), 22);
+        assert!(few.iter().all(|l| row.iter().any(|r| r.pos == l.pos && r.level == l.level)));
+        assert!(few.iter().any(|l| l.pos[0] == 900.5 && l.count == 1));
+        // Whatever order they are found in.
+        let back = fewer_lights(row.into_iter().rev().collect(), 8);
+        assert!(few.iter().zip(&back).all(|(a, b)| a.pos == b.pos && a.count == b.count));
     }
 
     /// One side of a plant's cross, standing on block `y`.

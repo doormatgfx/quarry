@@ -565,9 +565,33 @@ def build_material(m, images, groups):
             k.put(mix.inputs[1], k.add("ShaderNodeBsdfTransparent").outputs[0])
             k.put(mix.inputs[2], sh)
             sh = mix.outputs[0]
+        if m["glow"] and m["emit"] >= 7:
+            let_light_out(k, mat, out, sh)
+    if m["surface"] != "solid":  # how it throws a shadow, for `steady_shadows`
+        lamp = m["emit"] >= 7 and (m["frames"] > 1 or m["surface"] != "cutout")
+        mat["quarry_shade"] = "none" if lamp else "holes" if m["surface"] == "cutout" else m["surface"]
+        mat["quarry_image"], mat["quarry_frames"] = color[0].node.image.name, m["frames"]
     k.put(out.inputs[0], sh)
     out.location = (k.x + 200, 0)
     return mat
+
+
+def let_light_out(k, mat, out, shader):
+    """A lamp stands inside its block, so faces let light through that comes from behind them.
+
+    Sunlight still meets the far side of the block, which keeps its shadow.
+    """
+    mat.use_backface_culling_shadow = True
+    out.target = "EEVEE"
+    other = k.add("ShaderNodeOutputMaterial")
+    other.target = "CYCLES"
+    # Cycles looks from the lit spot towards the lamp, and so meets the front.
+    through = k.math("GREATER_THAN", k.add("ShaderNodeLightPath").outputs["Is Shadow Ray"], k.add("ShaderNodeNewGeometry").outputs["Backfacing"])
+    mix = k.add("ShaderNodeMixShader")
+    k.put(mix.inputs[0], through)
+    k.put(mix.inputs[1], shader)
+    k.put(mix.inputs[2], k.add("ShaderNodeBsdfTransparent").outputs[0])
+    k.put(other.inputs[0], mix.outputs[0])
 
 
 # --------------------------------------------------------------------- meshes
@@ -675,13 +699,17 @@ def build_labels(labels, coll, root, camera):
 def build_lamps(lights, coll, root, ctrl):
     shared = {}
     for l in lights:
-        key = (tuple(round(c, 2) for c in l["color"]), l["level"], min(l["count"], 16))
+        size = round(l.get("size", 0.25), 2)
+        key = (tuple(round(c, 2) for c in l["color"]), l["level"], min(l["count"], 64), size)
         data = shared.get(key)
         if data is None:
             data = bpy.data.lights.new("Glow", "POINT")
             data.color = l["color"]
-            data.shadow_soft_size = 0.25
-            watts = 130.0 * (l["level"] / 15) ** 2 * key[2] ** 0.5
+            data.shadow_soft_size = size
+            for name, value in (("use_absolute_resolution", True), ("shadow_maximum_resolution", 0.02)):
+                if hasattr(data, name):  # finer than this and EEVEE runs out of room for the shadows
+                    setattr(data, name, value)
+            watts = 225.0 * (l["level"] / 15) ** 2 * key[2] ** 0.5 * root.scale[0] ** 2
             drive(data, "energy", f"{watts:.2f} * glow", ctrl)
             shared[key] = data
         ob = bpy.data.objects.new("Glow", data)
@@ -1640,79 +1668,303 @@ def use_graphics_card(scene):
         pass
 
 
-def cut_up(scene, size=128):
-    """Cut the land into pieces, for a render only; the file keeps whole layers.
+class Faces:
+    """The faces of a mesh as Quarry made it, to deal them out over several objects."""
 
-    For every sample EEVEE draws the shadows of each lamp anew, from all objects its light
-    could touch. Hundreds of torches would each go through most of the world. More objects
-    take time as well, so this only pays off where a dozen lamps or more are close by.
-    """
-    from mathutils import Vector
+    KNOWN = {"position", "material_index", "sharp_face", "UVMap", "Tint"}
 
-    lamps = [o for o in scene.objects if o.type == "LIGHT" and o.data.type == "POINT"]
-    lit = np.array([o.matrix_world.translation for o in lamps]).reshape(-1, 3)
-    # As EEVEE reckons how far a lamp shines.
-    faintest = max(scene.eevee.light_threshold, 1e-4)
-    reach = np.array([o.data.energy / (40 * faintest) for o in lamps]) ** 0.5
-    known = {"position", "material_index", "sharp_face", "UVMap", "Tint"}
-
-    def by_face(m):  # the build-up moves every face by itself, so it does the same in pieces
-        return m.type == "NODES" and m.node_group and m.node_group.get("quarry_nodes") == len(m.node_group.nodes)
-
-    for ob in list(scene.objects):
-        me = ob.data
-        if ob.type != "MESH" or len(me.polygons) < 20_000:
-            continue
-        box = np.array([ob.matrix_world @ Vector(c) for c in ob.bound_box])
-        gap = np.maximum(np.maximum(box.min(0) - lit, lit - box.max(0)), 0)
-        if (np.linalg.norm(gap, axis=1) < reach).sum() < 12:
-            continue
-        # Only what is still as Quarry made it, or something of yours could get lost.
-        if (
-            "quarry_part" not in ob or not all(map(by_face, ob.modifiers)) or me.users > 1
-            or any(s.link == "OBJECT" for s in ob.material_slots)
-            or known != {a.name for a in me.attributes if a.name[0] != "."}
-        ):
-            continue
+    def __init__(self, ob):
+        """Only takes what is still as Quarry made it, or something of yours could get lost."""
+        me = self.mesh = ob.data
+        at, nf = {a.name: a.data for a in me.attributes}, len(me.polygons)
+        self.usable = (
+            "quarry_part" in ob and nf > 0 and me.users == 1 and len(me.loops) == nf * 4 and len(me.materials) > 0
+            and all(s.link != "OBJECT" and s.material for s in ob.material_slots)
+            and {"position", "sharp_face", "UVMap", "Tint"} <= at.keys() and {n for n in at if n[0] != "."} <= self.KNOWN
+        )
+        if not self.usable:
+            return
 
         def read(items, prop="value", kind=np.int32, width=1):
             a = np.empty(len(items) * width, dtype=kind)
             items.foreach_get(prop, a)
             return a
 
-        at, nf = {a.name: a.data for a in me.attributes}, len(me.polygons)
-        squares = len(me.loops) == nf * 4 and (np.diff(read(me.polygons, "loop_start")) == 4).all()
-        slot = read(at["material_index"])
-        if not squares or not read(at["sharp_face"], kind=bool).all() or slot.max() >= len(me.materials):
-            continue
-        co = read(at["position"], "vector", np.float32, 3).reshape(-1, 3)
-        corner = read(at[".corner_vert"]).reshape(-1, 4)
-        uv = read(me.uv_layers["UVMap"].uv, "vector", np.float32, 2).reshape(nf, -1)
-        tint = read(at["Tint"], "color_srgb", np.float32, 4).reshape(nf, 4, 4)[:, 0]
-        x, y = (np.floor(co[corner[:, 0], i] / size).astype(np.int64) for i in (0, 1))
-        cell = x << 32 | y & 0xFFFFFFFF
-        order = np.argsort(cell, kind="stable")
-        ends = np.flatnonzero(np.diff(cell[order], append=cell[order[-1]] + 1)) + 1
-        renamed, wanted = np.empty(len(co), dtype=np.int32), np.zeros(len(co), dtype=bool)
-        place = np.empty(len(me.materials), dtype=np.int32)
-        for n, part in enumerate(np.split(order, ends[:-1])):
-            c, kinds = corner[part], slot[part]
-            used = np.flatnonzero(np.bincount(kinds))
+        self.slot = read(at["material_index"]) if "material_index" in at else np.zeros(nf, dtype=np.int32)
+        self.usable = (
+            (np.diff(read(me.polygons, "loop_start")) == 4).all()
+            and read(at["sharp_face"], kind=bool).all() and self.slot.max() < len(me.materials)
+        )
+        if not self.usable:
+            return
+        self.co = read(at["position"], "vector", np.float32, 3).reshape(-1, 3)
+        self.corner = read(at[".corner_vert"]).reshape(-1, 4)
+        self.uv = read(me.uv_layers["UVMap"].uv, "vector", np.float32, 2).reshape(nf, 4, 2)
+        self.tint = read(at["Tint"], "color_srgb", np.float32, 4).reshape(nf, 4, 4)[:, 0]
+
+    def deal(self, ob, kind):
+        """Give the faces of each kind an object. The first one stays where the object was; gives them all by kind."""
+        order = np.argsort(kind, kind="stable")
+        starts = np.flatnonzero(np.diff(kind[order], prepend=kind[order[0]] - 1))
+        renamed, wanted = np.empty(len(self.co), dtype=np.int32), np.zeros(len(self.co), dtype=bool)
+        place = np.empty(len(self.mesh.materials), dtype=np.int32)
+        made = {}
+        for part in np.split(order, starts[1:]):
+            c, slots = self.corner[part], self.slot[part]
+            used = np.flatnonzero(np.bincount(slots))
             place[used] = np.arange(len(used))
             wanted[c] = True
             mine = np.flatnonzero(wanted)
             wanted[mine] = False
             renamed[mine] = np.arange(len(mine))
             piece = build_mesh(
-                me.name, [me.materials[i] for i in used], co[mine].ravel(), renamed[c].ravel(),
-                uv[part].ravel(), tint[part], place[kinds],
+                self.mesh.name, [self.mesh.materials[i] for i in used], self.co[mine].ravel(), renamed[c].ravel(),
+                self.uv[part].ravel(), self.tint[part], place[slots],
             )
-            if n:  # the first piece stays in the object, for whatever points at it
+            if made:  # the first piece stays in the object, for whatever points at it
                 home, ob = ob.users_collection, ob.copy()
                 for coll in home:
                     coll.objects.link(ob)
             ob.data = piece
-        bpy.data.meshes.remove(me)
+            made[int(kind[part[0]])] = ob
+        bpy.data.meshes.remove(self.mesh)
+        return made
+
+
+def lamps_of(scene):
+    """The lamps that are on, where they are, and how far they shine as EEVEE reckons it."""
+    lamps = [o for o in scene.objects if o.type == "LIGHT" and o.data.type == "POINT" and not o.hide_render]
+    where = np.array([o.matrix_world.translation for o in lamps], dtype=float).reshape(-1, 3)
+    faintest = 100 * max(scene.eevee.light_threshold, 1e-4)
+    return lamps, where, np.array([max(o.data.energy, 0) / faintest for o in lamps]) ** 0.5
+
+
+def lamps_near(lo, hi, where, reach):
+    """How many lamps shine on a box."""
+    gap = np.maximum(np.maximum(lo - where, where - hi), 0)
+    return int((np.linalg.norm(gap, axis=1) < reach).sum())
+
+
+def by_face(m):
+    """Whether a modifier is Quarry's own build-up, which moves every face by itself and so does the same in pieces."""
+    return m.type == "NODES" and m.node_group and m.node_group.get("quarry_nodes") == len(m.node_group.nodes)
+
+
+def cut_up(scene, size=128):
+    """Cut the land into pieces, for a render only; the file keeps whole layers.
+
+    EEVEE draws the shadows of each lamp from all objects its light could touch. Hundreds
+    of torches would each go through most of the world. More objects take time as well, so
+    this only pays off where a dozen lamps or more are close by.
+    """
+    from mathutils import Vector
+
+    _, where, reach = lamps_of(scene)
+    for ob in list(scene.objects):
+        if ob.type != "MESH" or not ob.visible_shadow or len(ob.data.polygons) < 20_000 or not all(map(by_face, ob.modifiers)):
+            continue
+        box = np.array([ob.matrix_world @ Vector(c) for c in ob.bound_box])
+        if lamps_near(box.min(0), box.max(0), where, reach) < 12:
+            continue
+        f = Faces(ob)
+        if f.usable:
+            x, y = (np.floor(f.co[f.corner[:, 0], i] / size).astype(np.int64) for i in (0, 1))
+            f.deal(ob, x << 32 | y & 0xFFFFFFFF)
+
+
+# ------------------------------------------------------------ shadows of lamps
+
+
+def cut_outs(mask):
+    """As few rectangles as it easily takes to cover what is not see-through: left, bottom, right and top from 0 to 1."""
+    left, (h, w), found = mask.copy(), mask.shape, []
+    for y in range(h):
+        for x in range(w):
+            if left[y, x]:
+                x2, y2 = x + 1, y + 1
+                while x2 < w and left[y, x2]:
+                    x2 += 1
+                while y2 < h and left[y2, x:x2].all():
+                    y2 += 1
+                left[y:y2, x:x2] = False
+                found.append((x / w, y / h, x2 / w, y2 / h))
+    return np.array(found, dtype=np.float32).reshape(-1, 4)
+
+
+def coarser(mask):
+    """Half the detail, with as much to see through as before."""
+    h, w = (n // 2 for n in mask.shape)
+    full = mask[: h * 2, : w * 2].reshape(h, 2, w, 2).mean((1, 3)).ravel()
+    out = np.zeros(h * w, dtype=bool)
+    out[np.argsort(-full, kind="stable")[: round(mask.mean() * h * w)]] = True
+    return out.reshape(h, w)
+
+
+def cut_out(co, uv, shapes):
+    """Lay the shapes of a texture onto faces that wear it. Gives the corners of what comes out."""
+    lo, hi = uv.min(1), uv.max(1)
+    first = np.floor(lo + 1e-4).astype(int)
+    many = np.maximum(np.ceil(hi - 1e-4).astype(int) - first, 1)  # a joined face repeats its texture
+    n = many.prod(1)
+    face = np.repeat(np.arange(len(co)), n)
+    k = np.arange(len(face)) - np.repeat(np.cumsum(n) - n, n)
+    tile = first[face] + np.stack([k % many[face, 0], k // many[face, 0]], 1)
+    a = np.maximum(tile[:, None] + shapes[None, :, :2], lo[face][:, None])
+    b = np.minimum(tile[:, None] + shapes[None, :, 2:], hi[face][:, None])
+    row, col = np.nonzero((b - a > 1e-4).all(2))
+    a, b, face = a[row, col], b[row, col], face[row]
+    # From places in the texture back to places in the world.
+    e1, e2, d1, d2 = uv[:, 1] - uv[:, 0], uv[:, 3] - uv[:, 0], co[:, 1] - co[:, 0], co[:, 3] - co[:, 0]
+    det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    det = np.where(np.abs(det) < 1e-9, np.inf, det)[:, None]
+    du, dv = (d1 * e2[:, 1:] - d2 * e1[:, 1:]) / det, (d2 * e1[:, :1] - d1 * e2[:, :1]) / det
+    start, du, dv = (co[:, 0] - du * uv[:, 0, :1] - dv * uv[:, 0, 1:])[face], du[face], dv[face]
+    return np.stack([start + du * u[:, None] + dv * v[:, None] for u, v in (
+        (a[:, 0], a[:, 1]), (b[:, 0], a[:, 1]), (b[:, 0], b[:, 1]), (a[:, 0], b[:, 1]))], 1).astype(np.float32)
+
+
+def viewpoints(scene, video):
+    """Where the camera is during the film, and how many pixels a block takes up one block away from it."""
+    cam, r, now, spots = scene.camera, scene.render, scene.frame_current, []
+    frames = np.unique(np.linspace(scene.frame_start, scene.frame_end, 24).astype(int)) if video else [now]
+    for f in frames:
+        if video:
+            scene.frame_set(int(f))
+        spots.append(cam.matrix_world.copy())
+    if video:
+        scene.frame_set(now)
+    corners = cam.data.view_frame(scene=scene)
+    wide = max(abs(corners[0].x - corners[2].x), 1e-6)
+    if cam.data.type == "ORTHO":  # as if all of it were equally close
+        return spots, r.resolution_x / wide
+    return spots, r.resolution_x / wide * abs(corners[0].z)
+
+
+def veil(scene, m, image):
+    """How much light water or stained glass holds back, as its shader has it."""
+    dark = float(image[..., 3].mean())
+    if m["quarry_shade"] == "water":
+        ctrl = bpy.data.objects.get(CONTROLS, {})
+        real, clay = float(ctrl.get("water", 0.35)), float(ctrl.get("clay", 0.0))
+        dark = (dark * 0.9 + 0.08) * (1 - real) + 0.4 * real
+        dark += (1 - dark) * clay
+    return min(max(dark, 0.0), 1.0)
+
+
+def steady_shadows(scene, video, most=1_500_000):
+    """Light from hundreds of lamps for the price of a few, in a render with EEVEE.
+
+    As long as anything with holes in its texture throws a shadow, such as leaves, EEVEE
+    draws the shadows of the lamps anew for every sample. So shapes cut out of real faces
+    throw those shadows instead, unseen by the camera, and drawing them once is enough.
+    Gives whether it could.
+    """
+    lamps, where, _ = lamps_of(scene)
+    if len(lamps) < 12 or scene.camera is None:
+        return False
+    meshes = [o for o in scene.objects if o.type == "MESH" and "quarry_part" in o and not o.hide_render]
+    shade = lambda m: m.get("quarry_shade", "") if m else ""
+    pick = [o for o in meshes if any(map(shade, o.data.materials))]
+    spots, sharp = viewpoints(scene, video)
+    eyes = np.array([m.translation for m in spots], dtype=float)
+    # Not for files from before materials told how they throw shadows, nor for a
+    # build-up, where every face moves, nor for whole countries of leaves.
+    steady = bool(pick) and not any(o.modifiers for o in meshes) and sum(len(o.data.polygons) for o in pick if o.name.startswith("Vegetation")) < 8_000_000
+    # There is room for the shadows of some 600 lamps. The rest are the ones
+    # furthest away, where the light on the ground is a dot or two.
+    away, bare = np.min([np.linalg.norm(where - e, axis=1) for e in eyes], axis=0), {}
+    for i in np.argsort(away, kind="stable")[600 if steady else 300 :]:
+        d = lamps[i].data
+        if d not in bare:
+            bare[d] = d.copy()
+            bare[d].use_shadow = False
+        lamps[i].data = bare[d]
+    if not steady:
+        return False
+
+    pool = []  # material, corners and texture places of faces, and how far away they are
+    for ob in pick:
+        mats, f = ob.data.materials, Faces(ob)
+        if not f.usable:
+            continue
+        thin = np.array([bool(shade(m)) for m in mats])[f.slot]
+        world = np.array(ob.matrix_world, dtype=np.float32)
+        co = (f.co @ world[:3, :3].T + world[:3, 3])[f.corner]
+        near = np.linalg.norm(np.maximum(np.maximum(co.min((0, 1)) - eyes, eyes - co.max((0, 1))), 0), axis=1).min()
+        size = 32 if near < 512 else 128  # detail follows the distance to such a cube
+        for i in np.unique(f.slot[thin]):
+            if shade(mats[i]) == "none":
+                continue
+            mine = np.flatnonzero(f.slot == i)
+            cell = np.floor(co[mine].mean(1) / size).astype(np.int64)
+            _, first, cell = np.unique((cell + 2**20) @ (1 << 42, 1 << 21, 1), return_index=True, return_inverse=True)
+            for n, part in enumerate(np.split(mine[np.argsort(cell, kind="stable")], np.cumsum(np.bincount(cell))[:-1])):
+                lo = np.floor(co[mine[first[n]]].mean(0) / size) * size
+                gap = np.maximum(np.maximum(lo - eyes, eyes - lo - size), 0)
+                pool.append((mats[i], co[part], f.uv[part], max(float(np.linalg.norm(gap, axis=1).min()), 1.0)))
+        made = f.deal(ob, thin.astype(np.int64)) if not thin.all() else {1: ob}
+        if 1 in made:
+            made[1].visible_shadow = False
+
+    # Shapes no finer than a pixel, and coarser still if that is too many.
+    ladder = {}
+    for m in {p[0] for p in pool}:
+        img = bpy.data.images[m["quarry_image"]]
+        w, h = img.size
+        px = np.empty(w * h * img.channels, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        px = px.reshape(h, w, -1)[h - h // m.get("quarry_frames", 1) :]  # the first frame is at the top
+        if m["quarry_shade"] != "holes":
+            dark = veil(scene, m, px)
+            rows = lambda n: np.array([(0, i / n, 1, (i + dark) / n) for i in range(n)], dtype=np.float32)
+            ladder[m], whole = [(n, rows(n), 1) for n in (32, 16, 8, 4, 2)], rows(1)
+        else:
+            mask, ladder[m] = px[..., 3] > 0.5, []
+            side = mask.mean() ** 0.5 / 2
+            whole = np.array([(0.5 - side, 0.5 - side, 0.5 + side, 0.5 + side)], dtype=np.float32)
+            while min(mask.shape) > 1:
+                if max(mask.shape) <= 64:
+                    ladder[m].append((max(mask.shape), cut_outs(mask), 1))
+                mask = coarser(mask)
+        # Where a block is less than a pixel, one shape stands for several blocks.
+        ladder[m] += [(1 / n, whole, n * n) for n in (1, 2, 4, 8)]
+
+    def shapes(m, far, slack):
+        finest = sharp / (1.0 if scene.camera.data.type == "ORTHO" else far) / slack
+        return next((step[1:] for step in ladder[m] if step[0] <= finest), ladder[m][-1][1:])
+
+    def cost(m, far, slack):
+        cut, stands_for = shapes(m, far, slack)
+        return len(cut) / stands_for
+
+    area = [float(np.ptp(uv, axis=1).prod(1).clip(0.05).sum()) for _, _, uv, _ in pool]
+    slack = 1.0
+    while slack < 1000 and sum(cost(m, far, slack) * a for (m, _, _, far), a in zip(pool, area)) > most:
+        slack *= 1.5
+    cells, stand = {}, {}
+    for m, co, uv, far in pool:
+        c = tuple(np.floor(co[0].mean(0) / 64).astype(int))
+        cut, stands_for = shapes(m, far, slack)
+        cut = cut_out(co, uv, cut)[stands_for // 2 :: stands_for]
+        if stands_for > 1:
+            mid = cut.mean(1, keepdims=True)
+            cut = mid + (cut - mid) * stands_for**0.5
+        cells.setdefault((c, m.use_backface_culling_shadow), []).append(cut)
+    for (_, lets_out), parts in cells.items():
+        co = np.concatenate(parts)
+        n = len(co)
+        if not n:
+            continue
+        if lets_out not in stand:
+            stand[lets_out] = bpy.data.materials.new("Quarry shadows")
+            stand[lets_out].use_backface_culling_shadow = lets_out
+        ob = bpy.data.objects.new("Shadows", build_mesh(
+            "Shadows", [stand[lets_out]], co.ravel(), np.arange(n * 4, dtype=np.int32), np.zeros(n * 8, dtype=np.float32),
+            np.ones((n, 4), dtype=np.float32), np.zeros(n, dtype=np.int32),
+        ))
+        ob.visible_camera = False
+        scene.collection.objects.link(ob)
+    return True
 
 
 def shoot(scene, **how):
@@ -1745,7 +1997,8 @@ def render(out, opts):
         if video and hasattr(scene.eevee, "taa_render_samples"):
             scene.eevee.taa_render_samples = min(scene.eevee.taa_render_samples, 16)
         shadow_room(scene)
-        cut_up(scene)
+        if not steady_shadows(scene, video) or video:  # for one picture, cutting takes longer than it saves
+            cut_up(scene)
     r.use_file_extension = False
     r.filepath = out
     report(0.02)

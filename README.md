@@ -93,7 +93,8 @@ The new selection replaces the old one in place. Cameras, changes to materials, 
 ## What ends up in Blender
 
 - Grass, leaves and water in their biome colours, and the same random block rotations as in the game.
-- Animated water, lava, fire and portals. Torches, lava and other light blocks glow and get lamps.
+- Animated water, lava, fire and portals.
+- Light from every torch, lantern, campfire, glowstone and other light block, each with its own lamp in the flame, its own colour and the reach it has in the game. Glowing blocks that touch share a lamp, and so does a pool of lava. It shows best at night: set the hour to 21 or so. Past 2,000 lamps, the ones closest together are joined.
 - One object per layer (terrain, plants, water, glass, lights, builds), or split by block type or chunk.
 - A real sky for the hour: blue at noon, gold and red when the sun is low, stars and a moon at night, with the game's flat clouds drifting across. The file opens in late afternoon light, which gives long shadows.
 - The finishing a lens gives: haze over the distance, a glow around the sun, torches and lava, and darker corners. It is a compositor setup called **Quarry Film**, shown when you look through the camera.
@@ -119,7 +120,7 @@ Select the **Quarry Controls** object and open its custom properties to change t
 | `bloom` | Glow around the sun, lights and glints |
 | `vignette` | How dark the corners are |
 
-The file opens set to EEVEE. Cycles gives the better picture, above all for water.
+The file opens set to EEVEE. Cycles gives the better picture, above all for water. At night among hundreds of lamps, EEVEE is much slower when you render from Blender yourself than with Quarry's **Render picture**, which prepares the shadows of leaves and plants first.
 
 ## Large selections
 

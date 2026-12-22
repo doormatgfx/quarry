@@ -561,8 +561,12 @@ fn finish_scene(
     let lights: Vec<Value> = mesh
         .lights
         .iter()
-        .take(400)
-        .map(|l| json!({ "pos": to_blender(l.pos, c), "color": l.color, "level": l.level, "count": l.count }))
+        .map(|l| {
+            json!({
+                "pos": to_blender(l.pos, c), "color": l.color, "level": l.level,
+                "count": l.count, "size": l.size, "lava": l.lava,
+            })
+        })
         .collect();
     let o = mesh.origin;
     let world = [o[0] as f32 + c[0], -(o[2] as f32 + c[2]), o[1] as f32];
