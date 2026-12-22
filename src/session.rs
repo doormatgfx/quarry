@@ -15,11 +15,14 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
+/// Dimension, region x and z, and the height to look down from.
 type SurfaceKey = (usize, i32, i32, i32);
 type Slot<T> = Arc<OnceLock<Option<Arc<T>>>>;
+type Regions = Arc<FxHashSet<(i32, i32)>>;
 
 /// A small map that forgets its oldest entries.
 struct Recent<K, T> {
@@ -48,6 +51,17 @@ impl<K: Eq + Hash + Clone, T> Recent<K, T> {
         self.order.push_back(k.clone());
         self.map.entry(k).or_default().clone()
     }
+    fn has(&self, k: &K) -> bool {
+        self.map.get(k).is_some_and(|s| s.get().is_some())
+    }
+}
+
+/// How soon a region can be drawn: from memory, from its cache file, or from its chunks.
+#[derive(PartialEq)]
+enum Ready {
+    Now,
+    Soon,
+    Later,
 }
 
 pub struct Session {
@@ -59,10 +73,15 @@ pub struct Session {
     pub jar_version: String,
     pub notes: Vec<String>,
     surfaces: Mutex<Recent<SurfaceKey, Surface>>,
+    /// Regions at 128 pixels, and at 32 and 16.
     thumbs: Mutex<Recent<(SurfaceKey, Style), Vec<u8>>>,
+    tinies: Mutex<Recent<(SurfaceKey, Style), Vec<u8>>>,
+    /// The regions of each dimension, and when that was looked up.
+    present: Mutex<FxHashMap<usize, (Instant, Regions)>>,
     chunks: Mutex<Recent<(usize, i32, i32), Chunk>>,
-    /// Player seconds per chunk, by region.
-    activity: Mutex<Recent<(usize, i32, i32), Vec<u32>>>,
+    activity: Mutex<Recent<(usize, i32, i32), surface::Activity>>,
+    /// Places far from the main area, once a dimension has been read.
+    spots: Mutex<FxHashMap<usize, Arc<(Vec<surface::Spot>, [i32; 2])>>>,
     structures: Mutex<FxHashMap<usize, FxHashSet<Structure>>>,
     /// Regions read and regions to read, per dimension, once a scan has begun.
     scans: Mutex<FxHashMap<usize, [usize; 2]>>,
@@ -108,9 +127,12 @@ impl Session {
             jar_version,
             notes,
             surfaces: Recent::new(48),
-            thumbs: Recent::new(6000),
+            thumbs: Recent::new(1500),
+            tinies: Recent::new(20_000),
+            present: Default::default(),
             chunks: Recent::new(600),
             activity: Recent::new(100_000),
+            spots: Default::default(),
             structures: Default::default(),
             scans: Default::default(),
             activity_scans: Default::default(),
@@ -155,15 +177,19 @@ impl Session {
         Some((file, h.finish()))
     }
 
-    fn load_surface(&self, dim: usize, rx: i32, rz: i32, ceil: i32) -> Option<Surface> {
-        let d = &self.info.dimensions[dim];
+    fn surface_file(&self, (dim, rx, rz, ceil): SurfaceKey) -> Option<(Option<PathBuf>, u64)> {
         let level = if ceil == SKY {
             "sky".into()
         } else {
             ceil.to_string()
         };
         let (file, stamp) = self.cache_file(dim, rx, rz, &level)?;
-        let file = file.map(|f| f.with_extension("srf"));
+        Some((file.map(|f| f.with_extension("srf")), stamp))
+    }
+
+    fn load_surface(&self, dim: usize, rx: i32, rz: i32, ceil: i32) -> Option<Surface> {
+        let d = &self.info.dimensions[dim];
+        let (file, stamp) = self.surface_file((dim, rx, rz, ceil))?;
         let cached = file.as_ref().and_then(|f| Surface::load(f, stamp));
         let s = match cached {
             Some(s) => s,
@@ -173,12 +199,12 @@ impl Session {
                     s.save(f, stamp);
                 }
                 // The chunks were open anyway, so the activity map comes for free.
-                if let Some(secs) = s.inhabited.take() {
+                if let Some(act) = s.activity.take() {
                     if let Some((Some(f), stamp)) = self.cache_file(dim, rx, rz, "act") {
-                        surface::save_activity(&f.with_extension("act"), stamp, &secs);
+                        surface::save_activity(&f.with_extension("act"), stamp, &act);
                     }
                     let slot = self.activity.lock().slot((dim, rx, rz));
-                    let _ = slot.set(Some(Arc::new(secs)));
+                    let _ = slot.set(Some(Arc::new(act)));
                 }
                 s
             }
@@ -191,8 +217,18 @@ impl Session {
         Some(s)
     }
 
-    /// Player seconds for each chunk of a region.
-    pub fn activity(&self, dim: usize, rx: i32, rz: i32) -> Option<Arc<Vec<u32>>> {
+    /// Finds out about a region's structures. Its chunks are only read the first time.
+    fn learn(&self, dim: usize, rx: i32, rz: i32) {
+        if let Some((Some(f), stamp)) = self.surface_file((dim, rx, rz, SKY))
+            && let Some(list) = surface::load_structures(&f, stamp)
+        {
+            self.structures.lock().entry(dim).or_default().extend(list);
+            return;
+        }
+        self.load_surface(dim, rx, rz, SKY);
+    }
+
+    pub fn activity(&self, dim: usize, rx: i32, rz: i32) -> Option<Arc<surface::Activity>> {
         let slot = self.activity.lock().slot((dim, rx, rz));
         slot.get_or_init(|| {
             let (file, stamp) = self.cache_file(dim, rx, rz, "act")?;
@@ -210,18 +246,18 @@ impl Session {
     }
 
     /// A region as a picture in one of the map styles.
-    fn shaded(&self, dim: usize, rx: i32, rz: i32, ceil: i32, style: Style) -> Option<Vec<u8>> {
+    fn shaded(&self, (dim, rx, rz, ceil): SurfaceKey, style: Style) -> Option<Vec<u8>> {
         let s = self.surface(dim, rx, rz, ceil)?;
         let act = (style == Style::Activity)
             .then(|| self.activity(dim, rx, rz))
             .flatten();
-        Some(s.shade(style, act.as_ref().map(|a| a.as_slice())))
+        Some(s.shade(style, act.as_ref().map(|a| a.secs.as_slice())))
     }
 
-    /// The busiest spots among the regions read so far, with how many regions
-    /// have been read of how many.
-    pub fn places(&self, dim: usize) -> (Vec<surface::Place>, [usize; 2]) {
-        let mut secs = FxHashMap::default();
+    /// Player seconds and players' chests of every chunk read so far that has any.
+    #[allow(clippy::type_complexity)]
+    fn activity_so_far(&self, dim: usize) -> [FxHashMap<(i32, i32), u32>; 2] {
+        let (mut secs, mut chests) = (FxHashMap::default(), FxHashMap::default());
         let slots: Vec<_> = {
             let a = self.activity.lock();
             a.map
@@ -232,12 +268,41 @@ impl Session {
         };
         for ((_, rx, rz), slot) in slots {
             let Some(Some(a)) = slot.get() else { continue };
-            for (i, &v) in a.iter().enumerate().filter(|(_, v)| **v > 0) {
-                secs.insert((rx * 32 + (i % 32) as i32, rz * 32 + (i / 32) as i32), v);
+            for (from, to) in [(&a.secs, &mut secs), (&a.chests, &mut chests)] {
+                for (i, &v) in from.iter().enumerate().filter(|(_, v)| **v > 0) {
+                    to.insert((rx * 32 + (i % 32) as i32, rz * 32 + (i / 32) as i32), v);
+                }
             }
         }
-        let scan = self.activity_scans.lock().get(&dim).copied().unwrap_or_default();
-        (surface::places(&secs, 60), scan)
+        [secs, chests]
+    }
+
+    fn activity_scanned(&self, dim: usize) -> [usize; 2] {
+        self.activity_scans.lock().get(&dim).copied().unwrap_or_default()
+    }
+
+    /// The busiest spots among the regions read so far, with how many regions
+    /// have been read of how many.
+    pub fn places(&self, dim: usize) -> (Vec<surface::Place>, [usize; 2]) {
+        let scan = self.activity_scanned(dim);
+        let [secs, _] = self.activity_so_far(dim);
+        (surface::places(&secs, 1800, 60), scan)
+    }
+
+    /// Places far from the main area and the middle of that area. They can only
+    /// be told apart once everything has been read, so there are none before.
+    #[allow(clippy::type_complexity)]
+    pub fn spots(&self, dim: usize) -> (Option<Arc<(Vec<surface::Spot>, [i32; 2])>>, [usize; 2]) {
+        let scan = self.activity_scanned(dim);
+        if scan[1] == 0 || scan[0] < scan[1] {
+            return (None, scan);
+        }
+        let mut done = self.spots.lock();
+        let found = done.entry(dim).or_insert_with(|| {
+            let [secs, chests] = self.activity_so_far(dim);
+            Arc::new(surface::spots(&secs, &chests))
+        });
+        (Some(found.clone()), scan)
     }
 
     /// Reads the activity of a whole dimension in the background.
@@ -314,7 +379,7 @@ impl Session {
                     let Some(s) = me.upgrade() else { return };
                     // One unreadable region must not end the scan.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        s.load_surface(dim, rx, rz, SKY)
+                        s.learn(dim, rx, rz)
                     }));
                     if let Some(p) = s.scans.lock().get_mut(&dim) {
                         p[0] += 1;
@@ -324,14 +389,72 @@ impl Session {
         }
     }
 
+    /// The regions there are. A world being played grows, so this does not last.
+    fn present(&self, dim: usize) -> Regions {
+        let mut all = self.present.lock();
+        if let Some((at, regions)) = all.get(&dim)
+            && at.elapsed().as_secs() < 5
+        {
+            return regions.clone();
+        }
+        let regions = Arc::new(self.regions(dim).into_iter().collect());
+        all.insert(dim, (Instant::now(), Arc::clone(&regions)));
+        regions
+    }
+
     /// 128-pixel version of a region, for zoomed-out tiles.
-    fn thumb(&self, dim: usize, rx: i32, rz: i32, ceil: i32, style: Style) -> Option<Arc<Vec<u8>>> {
-        let slot = self.thumbs.lock().slot(((dim, rx, rz, ceil), style));
+    fn thumb(&self, key: SurfaceKey, style: Style) -> Option<Arc<Vec<u8>>> {
+        let slot = self.thumbs.lock().slot((key, style));
+        slot.get_or_init(|| Some(Arc::new(surface::shrink(&self.shaded(key, style)?, SIZE, 4))))
+            .clone()
+    }
+
+    /// 32 and 16-pixel versions of a region, for tiles zoomed further out.
+    fn tiny(&self, key: SurfaceKey, style: Style) -> Option<Arc<Vec<u8>>> {
+        let slot = self.tinies.lock().slot((key, style));
         slot.get_or_init(|| {
-            let px = self.shaded(dim, rx, rz, ceil, style)?;
-            Some(Arc::new(surface::shrink(&px, SIZE, 4)))
+            let file = match style {
+                Style::Surface => self.surface_file(key).and_then(|(f, stamp)| Some((f?, stamp))),
+                _ => None,
+            };
+            if let Some(t) = file.as_ref().and_then(|(f, stamp)| surface::load_tiny(f, *stamp)) {
+                return Some(Arc::new(t));
+            }
+            let t = surface::tiny(&self.shaded(key, style)?);
+            if let Some((f, stamp)) = file
+                && surface::load_tiny(&f, stamp).is_none()
+            {
+                surface::add_tiny(&f, stamp, &t);
+            }
+            Some(Arc::new(t))
         })
         .clone()
+    }
+
+    /// A region as a square of `side` pixels, from 256 down to 16.
+    fn small(&self, key: SurfaceKey, style: Style, side: usize) -> Option<Vec<u8>> {
+        Some(match side {
+            256 => surface::shrink(&self.shaded(key, style)?, SIZE, 2),
+            64 | 128 => surface::shrink(&self.thumb(key, style)?, 128, 128 / side),
+            32 => self.tiny(key, style)?[..32 * 32 * 4].to_vec(),
+            _ => self.tiny(key, style)?[32 * 32 * 4..].to_vec(),
+        })
+    }
+
+    fn ready(&self, key: SurfaceKey, style: Style, side: usize) -> Ready {
+        let drawn = match side {
+            256 => false,
+            64 | 128 => self.thumbs.lock().has(&(key, style)),
+            _ => self.tinies.lock().has(&(key, style)),
+        };
+        let cached = || matches!(self.surface_file(key), Some((Some(f), stamp)) if surface::is_cached(&f, stamp));
+        if drawn {
+            Ready::Now
+        } else if self.surfaces.lock().has(&key) || cached() {
+            Ready::Soon
+        } else {
+            Ready::Later
+        }
     }
 
     /// A 512-pixel tile covering `2^lod` regions per side. Far-out tiles can cover a
@@ -349,51 +472,64 @@ impl Session {
         let png = |px: &[u8]| crate::assets::encode_png(SIZE as u32, SIZE as u32, px);
         let n = 1i32 << lod;
         if lod == 0 {
-            return (self.shaded(dim, tx, tz, ceil, style).map(|p| png(&p)), false);
+            return (self.shaded((dim, tx, tz, ceil), style).map(|p| png(&p)), false);
         }
-        let began = std::time::Instant::now();
-        let sub = SIZE / n as usize;
-        let mut px = vec![0u8; SIZE * SIZE * 4];
-        let (mut any, mut partial) = (false, false);
-        for j in 0..n {
-            for i in 0..n {
-                let (rx, rz) = (tx * n + i, tz * n + j);
-                let part = if lod == 1 {
-                    self.shaded(dim, rx, rz, ceil, style)
-                        .map(|p| surface::shrink(&p, SIZE, 2))
-                } else {
-                    if began.elapsed().as_millis() > 500 {
-                        let key = ((dim, rx, rz, ceil), style);
-                        let ready = self
-                            .thumbs
-                            .lock()
-                            .map
-                            .get(&key)
-                            .is_some_and(|s| s.get().is_some());
-                        if !ready {
-                            partial = true;
-                            continue;
+        let (began, side, present) = (Instant::now(), SIZE / n as usize, self.present(dim));
+        let late = || lod > 1 && began.elapsed().as_millis() > 500;
+        let key = |k: i32| (dim, tx * n + k % n, tz * n + k / n, ceil);
+        let there: Vec<i32> = (0..n * n)
+            .filter(|&k| present.contains(&(key(k).1, key(k).2)))
+            .collect();
+        // On threads of their own: Rayon's could end up waiting for each other.
+        let several = |threads: usize, list: &[i32], f: &(dyn Fn(i32) + Sync)| {
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..list.len().min(threads) {
+                    s.spawn(|| {
+                        while let Some(&k) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            f(k);
                         }
-                    }
-                    self.thumb(dim, rx, rz, ceil, style)
-                        .map(|t| surface::shrink(&t, 128, 128 / sub))
-                };
-                let Some(part) = part else { continue };
-                any = true;
-                for y in 0..sub {
-                    let at = ((j as usize * sub + y) * SIZE + i as usize * sub) * 4;
-                    px[at..at + sub * 4].copy_from_slice(&part[y * sub * 4..][..sub * 4]);
+                    });
                 }
+            });
+        };
+        let (parts, slow, partial) = (Mutex::new(vec![]), Mutex::new(vec![]), AtomicBool::new(false));
+        let draw = |k: i32| {
+            let part = self.small(key(k), style, side);
+            parts.lock().push((k, part));
+        };
+        // Everything that was seen before comes first; that takes only a moment.
+        several(8, &there, &|k| match self.ready(key(k), style, side) {
+            Ready::Later => slow.lock().push(k),
+            Ready::Soon if late() => partial.store(true, Ordering::Relaxed),
+            _ => draw(k),
+        });
+        let mut slow = slow.into_inner();
+        slow.sort_unstable();
+        several(4, &slow, &|k| match late() {
+            true => partial.store(true, Ordering::Relaxed),
+            false => draw(k),
+        });
+        let mut px = vec![0u8; SIZE * SIZE * 4];
+        let mut any = false;
+        for (k, part) in parts.into_inner() {
+            let Some(part) = part else { continue };
+            any = true;
+            let (i, j) = ((k % n) as usize, (k / n) as usize);
+            for (y, row) in part.chunks_exact(side * 4).enumerate() {
+                let at = ((j * side + y) * SIZE + i * side) * 4;
+                px[at..at + side * 4].copy_from_slice(row);
             }
         }
-        (any.then(|| png(&px)), partial)
+        (any.then(|| png(&px)), partial.into_inner())
     }
 
     pub fn chunk(&self, dim: usize, cx: i32, cz: i32) -> Option<Arc<Chunk>> {
         let slot = self.chunks.lock().slot((dim, cx, cz));
         slot.get_or_init(|| {
-            let raw = region::read_chunk(&self.info.dimensions[dim].dir, cx, cz).ok()??;
-            Some(Arc::new(Chunk::parse(&self.reg, &raw).ok()??))
+            let dir = &self.info.dimensions[dim].dir;
+            let read = region::read_chunk(dir, cx, cz, |raw| Chunk::parse(&self.reg, raw).ok()?);
+            Some(Arc::new(read.ok()???))
         })
         .clone()
     }
@@ -408,7 +544,7 @@ impl Session {
         let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
         let states = self.reg.snapshot();
         let biomes = self.reg.biomes.snapshot();
-        let col = surface::look_down(&self.reg, &states, &biomes, &c, lx, lz, ceil)?;
+        let col = surface::look_down(&self.reg, &states, &biomes, &c, ceil).swap_remove(lz << 4 | lx)?;
         let biome = biomes
             .get(c.biome(lx, col.height, lz) as usize)
             .map_or(String::new(), |b| b.name.clone());
@@ -416,7 +552,15 @@ impl Session {
     }
 
     /// Side view of a selection as seen from the south, one pixel per block.
-    pub fn profile(&self, dim: usize, [x0, z0, x1, z1]: [i32; 4]) -> Result<Profile> {
+    /// The suggested heights belong to what the map shows below `ceil`, and
+    /// reach the players' chests as well if asked to.
+    pub fn profile(
+        &self,
+        dim: usize,
+        [x0, z0, x1, z1]: [i32; 4],
+        ceil: i32,
+        chests: bool,
+    ) -> Result<Profile> {
         let (x0, x1, z0, z1) = (x0.min(x1), x0.max(x1), z0.min(z1), z0.max(z1));
         if x1 - x0 > 4096 || z1 - z0 > 4096 {
             bail!("selection too large for a side view");
@@ -484,7 +628,13 @@ impl Session {
         let stride = (((x1 - x0) / 96).max((z1 - z0) / 96) + 1) as usize;
         for z in (z0..=z1).step_by(stride) {
             for x in (x0..=x1).step_by(stride) {
-                let mut y = area.top(x, z);
+                let mut y = area.top(x, z).min(ceil);
+                if ceil != surface::SKY {
+                    // Like the map: from inside rock, drop into the open space below.
+                    while y > lo && self.reg.baked(&area.states[area.get(x, y, z) as usize]).solid_cube {
+                        y -= 1;
+                    }
+                }
                 while y > lo {
                     let b = self.reg.baked(&area.states[area.get(x, y, z) as usize]);
                     if area.get(x, y, z) != 0 {
@@ -500,11 +650,25 @@ impl Session {
         }
         ground.sort_unstable();
         let low = ground.get(ground.len() / 50).copied().unwrap_or(lo);
+        let mut fit = [(low - 5).max(lo), top.saturating_add(1).clamp(lo, hi)];
+        let mut buried = 0;
+        if chests {
+            for (cx, cz) in (x0 >> 4..=x1 >> 4).flat_map(|x| (z0 >> 4..=z1 >> 4).map(move |z| (x, z))) {
+                let Some(c) = self.chunk(dim, cx, cz) else { continue };
+                for &[x, y, z] in &c.chests {
+                    if (x0..=x1).contains(&x) && (z0..=z1).contains(&z) {
+                        buried += (y < low - 5) as u32;
+                        fit = [fit[0].min(y - 3).max(lo), fit[1].max(y + 4).min(hi)];
+                    }
+                }
+            }
+        }
         Ok(Profile {
             png: crate::assets::encode_png(w as u32, h as u32, &px),
             lo,
             hi,
-            fit: [(low - 5).max(lo), (top + 1).min(hi)],
+            fit,
+            buried,
         })
     }
 
@@ -608,7 +772,7 @@ impl Session {
         });
         let mut mo = mo.clone();
         mo.merge |= !eo.glb && crate::mesh::in_pieces(sel);
-        export::run_tiles(&self.reg, eo, source, progress, &mut |sink| {
+        export::run(&self.reg, eo, source, progress, &mut |sink| {
             self.mesh_tiles(i, sel, &mo, progress, sink)
         })
     }
@@ -643,4 +807,6 @@ pub struct Profile {
     pub lo: i32,
     pub hi: i32,
     pub fit: [i32; 2],
+    /// Chests below the ground that can be seen.
+    pub buried: u32,
 }

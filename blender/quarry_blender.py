@@ -23,6 +23,7 @@ import queue
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import bpy
 import numpy as np
@@ -205,7 +206,7 @@ def ensure_controls(scene):
 
 def controls_group(scene, ctrl):
     name = CONTROLS
-    outs = [(k[0], F) for k in KNOBS if k[0] != "time" and k[0] not in AIR] + [("ticks", F)]
+    outs = [(k[0], F) for k in KNOBS if k[0] != "time" and k[0] not in AIR]
     if t := bpy.data.node_groups.get(name):
         have = {s.name for s in t.interface.items_tree}
         outs = [o for o in outs if o[0] not in have]
@@ -217,24 +218,33 @@ def controls_group(scene, ctrl):
         t, k, _, go = new_group(name, [], outs)
     for knob, *_ in outs:
         n = k.add("ShaderNodeValue", label=knob)
-        if knob == "ticks":
-            fps = scene.render.fps / scene.render.fps_base
-            fc = n.outputs[0].driver_add("default_value")
-            fc.driver.expression = f"frame * 20 / {fps:g}"
-        else:
-            drive(n.outputs[0], "default_value", knob, ctrl)
+        drive(n.outputs[0], "default_value", knob, ctrl)
         k.put(go[knob], n.outputs[0])
     return t
 
 
-def flipbook_group(controls):
+def clock_group(scene):
+    """Game ticks. These are apart from the controls because every mesh that sees a
+    value change is made ready again: on each frame, that should only be what moves."""
+    name = "Quarry Clock"
+    if t := bpy.data.node_groups.get(name):
+        return t
+    t, k, _, go = new_group(name, [], [("Ticks", F)])
+    n = k.add("ShaderNodeValue", label="ticks")
+    fps = scene.render.fps / scene.render.fps_base
+    n.outputs[0].driver_add("default_value").driver.expression = f"frame * 20 / {fps:g}"
+    k.put(go["Ticks"], n.outputs[0])
+    return t
+
+
+def flipbook_group(clock):
     name = "Quarry Flipbook"
     if t := bpy.data.node_groups.get(name):
         return t
     t, k, gi, go = new_group(
         name, [("UV", V, None), ("Frames", F, 1.0), ("Ticks", F, 1.0)], [("UV", V)]
     )
-    now = k.group(controls).outputs["ticks"]
+    now = k.group(clock).outputs[0]
     x, y, _ = k.split(gi["UV"])
     down = k.math("FRACT", k.math("SUBTRACT", 1.0, y))
     frame = k.math("FLOOR", k.math("FLOORED_MODULO", k.math("DIVIDE", now, gi["Ticks"]), gi["Frames"]))
@@ -393,7 +403,7 @@ def drawn(k, ctl, shader, normal, lines):
     return mix.outputs[0]
 
 
-def water_group(controls):
+def water_group(controls, clock):
     name = "Quarry Water"
     if t := bpy.data.node_groups.get(name):
         return t
@@ -414,7 +424,7 @@ def water_group(controls):
     k.put(game.inputs[2], flat.outputs[0])
 
     # Real look: refraction with drifting ripples.
-    drift = k.math("MULTIPLY", ctl["ticks"], 0.012)
+    drift = k.math("MULTIPLY", k.group(clock).outputs[0], 0.012)
     p = k.join(k.math("ADD", x, drift), k.math("ADD", y, k.math("MULTIPLY", drift, 0.6)), k.math("ADD", z, drift))
     bump = k.add("ShaderNodeBump")
     k.put(bump.inputs["Height"], k.noise(p, 1.3, 3.0))
@@ -469,6 +479,11 @@ def water_group(controls):
     k.put(out.inputs[2], through.outputs[0])
     k.put(go["Shader"], styled(out.outputs[0]))
     return t
+
+
+def shared_groups(scene, ctrl):
+    controls, clock = controls_group(scene, ctrl), clock_group(scene)
+    return {"flipbook": flipbook_group(clock), "block": block_group(controls), "water": water_group(controls, clock)}
 
 
 # ------------------------------------------------------------------ materials
@@ -558,7 +573,39 @@ def build_material(m, images, groups):
 # --------------------------------------------------------------------- meshes
 
 
+def build_mesh(name, mats, co, corner, uv, tint, slot):
+    """A mesh of squares. The tint is a colour per square, from 0 to 1, and the slot its place in the materials."""
+    nv, nf = len(co) // 3, len(slot)
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(nv)
+    me.loops.add(nf * 4)
+    me.polygons.add(nf)
+
+    def put(name, kind, domain, values, items, prop, plain=None):
+        """Fill a layer of the mesh in one go, or item by item in a Blender that keeps it to itself."""
+        a = me.attributes.get(name) or (None if name[0] == "." else me.attributes.new(name, kind, domain))
+        if a and (a.name, a.data_type, a.domain) == (name, kind, domain):
+            a.data.foreach_set("vector" if kind == "FLOAT_VECTOR" else "value", values)
+        else:
+            items.foreach_set(prop, values if plain is None else plain)
+
+    put("position", "FLOAT_VECTOR", "POINT", co, me.vertices, "co")
+    put(".corner_vert", "INT", "CORNER", corner, me.loops, "vertex_index")
+    me.polygons.foreach_set("loop_start", np.arange(0, nf * 4, 4, dtype=np.int32))
+    for m in mats:
+        me.materials.append(m)
+    put("material_index", "INT", "FACE", slot.astype(np.int32), me.polygons, "material_index")
+    layer = me.uv_layers.new(name="UVMap", do_init=False)
+    layer.uv.foreach_set("vector", uv)
+    attr = me.color_attributes.new("Tint", "BYTE_COLOR", "CORNER")
+    attr.data.foreach_set("color_srgb", np.repeat(tint, 4, axis=0).ravel())
+    put("sharp_face", "BOOLEAN", "FACE", np.ones(nf, dtype=bool), me.polygons, "use_smooth", np.zeros(nf, dtype=bool))
+    me.update(calc_edges=True)
+    return me
+
+
 def build_object(o, blob, mats):
+    """An object of the scene folder, and where its corners are, seen from the scene's root."""
     nv, nf, at = o["verts"], o["faces"], o["offset"]
 
     def take(kind, n):
@@ -568,29 +615,14 @@ def build_object(o, blob, mats):
         return a
 
     co = take("<f4", nv * 3)
-    corner = take("<u4", nf * 4)
+    corner = take("<i4", nf * 4)
     uv = take("<f4", nf * 8)
     tint = take("u1", nf * 4).reshape(-1, 4)
     slot = take("<u2", nf)
 
-    me = bpy.data.meshes.new(o["name"])
-    me.vertices.add(nv)
-    me.vertices.foreach_set("co", co)
-    me.loops.add(nf * 4)
-    me.loops.foreach_set("vertex_index", corner.astype(np.int32))
-    me.polygons.add(nf)
-    me.polygons.foreach_set("loop_start", np.arange(0, nf * 4, 4, dtype=np.int32))
-    for i in o["materials"]:
-        me.materials.append(mats[i])
-    me.polygons.foreach_set("material_index", slot.astype(np.int32))
-    layer = me.uv_layers.new(name="UVMap", do_init=False)
-    layer.uv.foreach_set("vector", uv)
-    attr = me.color_attributes.new("Tint", "BYTE_COLOR", "CORNER")
-    rgba = np.repeat(tint.astype(np.float32) / 255.0, 4, axis=0)
-    attr.data.foreach_set("color_srgb", rgba.ravel())
-    me.polygons.foreach_set("use_smooth", np.zeros(nf, dtype=bool))
-    me.update(calc_edges=True)
-    me.validate()
+    me = build_mesh(o["name"], [mats[i] for i in o["materials"]], co, corner, uv, tint.astype(np.float32) / 255.0, slot)
+    if not o.get("clean"):  # Quarry has not made sure that no two faces are the same
+        me.validate()
     ob = bpy.data.objects.new(o["name"], me)
     ob["quarry_part"] = o["name"]
     if "shelf" in o and getattr(ob, "cycles", None):
@@ -601,7 +633,8 @@ def build_object(o, blob, mats):
     if "origin" in o:  # a player, creature or decoration: it turns and moves around its feet
         ob.location = o["origin"]
         ob["quarry_kind"] = o.get("kind", "Details")
-    return ob
+    co = co.reshape(-1, 3)
+    return ob, co + np.array(ob.location, dtype=np.float32) if "origin" in o else co
 
 
 def build_labels(labels, coll, root, camera):
@@ -821,13 +854,12 @@ def build_film(scene, ctrl):
     return t
 
 
-def set_haze(scene, root):
+def set_haze(scene, root, box):
     """Haze starts at the near edge of the land and is full well past the far one."""
     cam, world = scene.camera, scene.world
     if cam is None or world is None:
         return
-    lo, hi = bounds(land_of(root))
-    lo, hi = (np.array(v) * root.scale[0] + np.array(root.location) for v in (lo, hi))
+    lo, hi = (np.array(v) * root.scale[0] + np.array(root.location) for v in box)
     mid, reach = (lo + hi) / 2, float(np.hypot(*(hi - lo)[:2])) / 2
     away = float(np.linalg.norm(np.array(cam.matrix_world.translation) - mid))
     m = world.mist_settings
@@ -838,7 +870,8 @@ def set_haze(scene, root):
 def corners(o):
     """Where an object's corners are, seen from the scene's root."""
     co = np.empty(len(o.data.vertices) * 3, dtype=np.float32)
-    o.data.vertices.foreach_get("co", co)
+    if a := o.data.attributes.get("position"):
+        a.data.foreach_get("vector", co)
     return co.reshape(-1, 3) + np.array(o.location, dtype=np.float32)
 
 
@@ -996,8 +1029,8 @@ def land_of(root):
     return [o for o in root.children if o.type == "MESH" and "quarry_air" not in o]
 
 
-def apply_look(scene, look, time=None):
-    """Switch a Quarry scene to one of the ready-made styles."""
+def apply_look(scene, look, time=None, box=None):
+    """Switch a Quarry scene to one of the ready-made styles. `box` saves measuring the land."""
     ctrl = bpy.data.objects.get(CONTROLS)
     root = next((o for o in scene.objects if "minecraft_location" in o), None)
     if ctrl is None or root is None or look not in LOOKS:
@@ -1008,10 +1041,10 @@ def apply_look(scene, look, time=None):
     for name, default, *_ in KNOBS:
         if name in AIR:
             ctrl[name] = float(want.get(name, default))
-    set_haze(scene, root)
+    lo, hi = box = box or bounds(corners(o) for o in land_of(root))
+    set_haze(scene, root, box)
     if "time" in want or time is not None:
         ctrl["time"] = float(want.get("time", time))
-    lo, hi = bounds(land_of(root))
     coll = root.users_collection[0]
     if "Quarry Mist" not in bpy.data.objects:
         build_mist(coll, root, ctrl, lo, hi)
@@ -1048,30 +1081,41 @@ def apply_look(scene, look, time=None):
     return True
 
 
-def bounds(objects):
-    lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
-    for o in objects:
-        co = corners(o)
-        if len(co):
-            lo, hi = np.minimum(lo, co.min(0)), np.maximum(hi, co.max(0))
-    return lo, hi
+def in_parts(work, clouds, size=1 << 16):
+    """Go through lists of points a handful at a time, on several cores: Numpy lets the others run while it counts."""
+    parts = (co[i : i + size] for co in clouds for i in range(0, len(co), size))
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        return list(pool.map(work, parts))
 
 
-def outline(objects, lo, hi):
+def bounds(clouds):
+    """The lowest and the highest corner of some lists of points."""
+    ends = in_parts(lambda co: [(c.min(), c.max()) for c in co.T], clouds)
+    ends = np.array(ends or [[(np.inf, -np.inf)] * 3], dtype=float)
+    return ends[:, :, 0].min(0), ends[:, :, 1].max(0)
+
+
+def outline(clouds, lo, hi):
     """A few thousand points that stand for the whole shape, for framing."""
     step = max(float((hi - lo).max()) / 64, 1e-6)
     grid = np.zeros(((hi - lo) / step).astype(int) + 2, dtype=bool)
-    for o in objects:
-        i = np.rint((corners(o) - lo) / step).astype(int)
-        grid[i[:, 0], i[:, 1], i[:, 2]] = True
+    cells = grid.reshape(-1)
+
+    def mark(co):
+        at = 0
+        for c, start, n in zip(co.T, lo, grid.shape):
+            at = at * n + np.rint((c.astype(float) - start) / step).astype(int)
+        cells[at] = True
+
+    in_parts(mark, clouds)
     return np.argwhere(grid) * step + lo
 
 
-def build_cameras(scene, coll, objects, root, scale, turntable):
+def build_cameras(scene, coll, clouds, box, root, scale, turntable):
     from mathutils import Vector
 
-    lo, hi = bounds(objects)
-    points = outline(objects, lo, hi) * scale + np.array(root.location)
+    lo, hi = box
+    points = outline(clouds, lo, hi) * scale + np.array(root.location)
     mid = Vector((lo + hi) / 2) * scale + root.location
     points -= np.array(mid)
     if turntable:  # it has to fit from every side
@@ -1220,12 +1264,13 @@ def buildup_group():
     k.put(sp.inputs["Geometry"], split.outputs[0])
     k.put(sp.inputs["Position"], k.vmath("ADD", out, k.join(0.0, 0.0, lift)))
     k.put(go["Geometry"], sp.outputs[0])
+    t["quarry_nodes"] = len(t.nodes)  # shows whether anyone added to it
     return t
 
 
 def add_buildup(scene, objects):
     g = buildup_group()
-    lo, hi = bounds(objects)
+    lo, hi = bounds(corners(o) for o in objects)
     layers = max(1.0, float(hi[2] - lo[2]))
     per = min(2.0, 190.0 / layers)
     ids = {s.name: s.identifier for s in g.interface.items_tree if getattr(s, "in_out", "") == "INPUT"}
@@ -1254,6 +1299,11 @@ def set_modifier_input(m, ident, value):
 
 
 def import_scene(folder, context_scene=None, setup=True):
+    return place_scene(folder, context_scene, setup)[0]
+
+
+def place_scene(folder, context_scene=None, setup=True):
+    """Import a scene folder. Gives its objects, and the lowest and highest corner of them all."""
     scene = context_scene or bpy.context.scene
     with open(os.path.join(folder, "scene.json"), encoding="utf-8") as f:
         data = json.load(f)
@@ -1270,8 +1320,7 @@ def import_scene(folder, context_scene=None, setup=True):
     ctrl = ensure_controls(scene)
     if fresh:
         ctrl["time"], ctrl["water"] = float(data["time"]), float(data["water"])
-    controls = controls_group(scene, ctrl)
-    groups = {"flipbook": flipbook_group(controls), "block": block_group(controls), "water": water_group(controls)}
+    groups = shared_groups(scene, ctrl)
 
     images = Images(folder)
     mats = [build_material(m, images, groups) for m in data["materials"]]
@@ -1286,9 +1335,9 @@ def import_scene(folder, context_scene=None, setup=True):
     if data["use_world_location"]:
         root.location = [v * scale for v in data["world_location"]]
     coll.objects.link(root)
-    objects, shelves = [], {}
+    objects, clouds, shelves = [], [], {}
     for i, o in enumerate(data["objects"]):
-        ob = build_object(o, blob, mats)
+        ob, cloud = build_object(o, blob, mats)
         ob.parent = root
         kind = o.get("kind") or o.get("shelf")
         if kind and kind not in shelves:
@@ -1296,7 +1345,9 @@ def import_scene(folder, context_scene=None, setup=True):
             coll.children.link(shelves[kind])
         (shelves[kind] if kind else coll).objects.link(ob)
         objects.append(ob)
+        clouds.append(cloud)
         report(0.35 + 0.45 * (i + 1) / len(data["objects"]))
+    box = bounds(clouds)
     if data["lights"]:
         lamps = bpy.data.collections.new("Lamps")
         coll.children.link(lamps)
@@ -1305,7 +1356,7 @@ def import_scene(folder, context_scene=None, setup=True):
         studio = bpy.data.collections.new("Sky and Cameras")
         scene.collection.children.link(studio)
         build_sky(scene, studio, ctrl)
-        build_cameras(scene, studio, objects, root, scale, data["animation"] == "turntable")
+        build_cameras(scene, studio, clouds, box, root, scale, data["animation"] == "turntable")
         scene_settings(scene)
         if getattr(scene, "compositing_node_group", "") is None:  # never over a compositor of your own
             build_film(scene, ctrl)
@@ -1313,14 +1364,14 @@ def import_scene(folder, context_scene=None, setup=True):
         build_shots(scene, studio if setup else coll, data["cameras"], root, scale, setup)
     if fresh:
         bpy.context.view_layer.update()  # cameras must know where they stand
-        apply_look(scene, data.get("look", "natural"))
+        apply_look(scene, data.get("look", "natural"), box=box)
     if data.get("labels"):
         tags = bpy.data.collections.new("Name tags")
         coll.children.link(tags)
         build_labels(data["labels"], tags, root, scene.camera)
     if data["animation"] == "buildup":  # the land assembles; whoever lives on it just stands there
         add_buildup(scene, [o for o in objects if "quarry_kind" not in o])
-    return objects
+    return objects, box
 
 
 def sync_scene(folder, scene):
@@ -1330,15 +1381,14 @@ def sync_scene(folder, scene):
     """
     root = next((o for o in scene.objects if "minecraft_location" in o), None)
     if root is None:
-        return import_scene(folder, scene, setup=True)
+        return import_scene(folder, scene)
     with open(os.path.join(folder, "scene.json"), encoding="utf-8") as f:
         data = json.load(f)
     if data.get("format") != 1:
         raise ValueError("This scene was written by a newer Quarry; update the add-on.")
     blob = np.memmap(os.path.join(folder, "mesh.bin"), dtype="u1", mode="r")
     ctrl = ensure_controls(scene)
-    controls = controls_group(scene, ctrl)
-    groups = {"flipbook": flipbook_group(controls), "block": block_group(controls), "water": water_group(controls)}
+    groups = shared_groups(scene, ctrl)
     parts = {o.get("quarry_part", o.name): o for o in land_of(root)}
     known = {}
     for ob in parts.values():
@@ -1353,7 +1403,7 @@ def sync_scene(folder, scene):
     stale = dict(parts)
     objects = []
     for o in data["objects"]:
-        made = build_object(o, blob, mats)
+        made, _ = build_object(o, blob, mats)
         old = stale.pop(o["name"], None)
         if old is None:
             made.parent = root
@@ -1392,7 +1442,7 @@ def sync_scene(folder, scene):
         build_labels(data["labels"], tags, root, scene.camera)
     root["minecraft_location"] = data["world_location"]
     # The air around it has to fit the new shape.
-    lo, hi = bounds(land_of(root))
+    lo, hi = box = bounds(corners(o) for o in land_of(root))
     for ob in [o for o in root.children if "quarry_air" in o]:
         kind, home = ob["quarry_air"], ob.users_collection[0]
         me = ob.data
@@ -1402,7 +1452,7 @@ def sync_scene(folder, scene):
             build_mist(home, root, ctrl, lo, hi)
         else:
             build_weather(scene, home, root, kind, lo, hi)
-    set_haze(scene, root)
+    set_haze(scene, root, box)
     return objects
 
 
@@ -1486,6 +1536,13 @@ def link_stop():
     LINK.update(thread=None, stop=None, on=False, note="Not connected")
 
 
+def shadow_room(scene):
+    """EEVEE leaves shadows out once its room for them is full. A lamp needs up to six of the 2048 places."""
+    lamps = sum(o.type == "LIGHT" for o in scene.objects)
+    if lamps > 300 and getattr(scene.eevee, "shadow_pool_size", "") == "512":
+        scene.eevee.shadow_pool_size = "1024"
+
+
 def scene_settings(scene):
     for engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
         try:
@@ -1497,6 +1554,7 @@ def scene_settings(scene):
     for name, value in (("use_raytracing", True), ("use_shadows", True), ("taa_render_samples", 64)):
         if hasattr(ee, name):
             setattr(ee, name, value)
+    shadow_room(scene)
     if hasattr(scene, "cycles"):  # leaves stack many see-through layers
         scene.cycles.transparent_max_bounces = 32
         scene.cycles.samples = 256
@@ -1537,12 +1595,15 @@ def prepare_windows(extent):
                 pass
 
 
-def main(folder, out):
+def main(folder, out, early=False):
     clean_slate()
     scene = bpy.context.scene
+    # Quarry starts Blender while the scene is still being written, and says
+    # when it is there. If nothing comes there will be no scene.
+    if early and sys.stdin.readline().strip() != "go":
+        return
     report(0.05)
-    objects = import_scene(folder, scene)
-    lo, hi = bounds(objects)
+    _, (lo, hi) = place_scene(folder, scene)
     prepare_windows(float((hi - lo).max()))
     ctrl = bpy.data.objects[CONTROLS]
     for o in bpy.data.objects:
@@ -1572,9 +1633,97 @@ def use_graphics_card(scene):
                 for d in prefs.devices:
                     d.use = d.type != "CPU"
                 scene.cycles.device = "GPU"
+                if hasattr(scene.cycles, "denoising_use_gpu"):
+                    scene.cycles.denoising_use_gpu = True
                 return
     except Exception:
         pass
+
+
+def cut_up(scene, size=128):
+    """Cut the land into pieces, for a render only; the file keeps whole layers.
+
+    For every sample EEVEE draws the shadows of each lamp anew, from all objects its light
+    could touch. Hundreds of torches would each go through most of the world. More objects
+    take time as well, so this only pays off where a dozen lamps or more are close by.
+    """
+    from mathutils import Vector
+
+    lamps = [o for o in scene.objects if o.type == "LIGHT" and o.data.type == "POINT"]
+    lit = np.array([o.matrix_world.translation for o in lamps]).reshape(-1, 3)
+    # As EEVEE reckons how far a lamp shines.
+    faintest = max(scene.eevee.light_threshold, 1e-4)
+    reach = np.array([o.data.energy / (40 * faintest) for o in lamps]) ** 0.5
+    known = {"position", "material_index", "sharp_face", "UVMap", "Tint"}
+
+    def by_face(m):  # the build-up moves every face by itself, so it does the same in pieces
+        return m.type == "NODES" and m.node_group and m.node_group.get("quarry_nodes") == len(m.node_group.nodes)
+
+    for ob in list(scene.objects):
+        me = ob.data
+        if ob.type != "MESH" or len(me.polygons) < 20_000:
+            continue
+        box = np.array([ob.matrix_world @ Vector(c) for c in ob.bound_box])
+        gap = np.maximum(np.maximum(box.min(0) - lit, lit - box.max(0)), 0)
+        if (np.linalg.norm(gap, axis=1) < reach).sum() < 12:
+            continue
+        # Only what is still as Quarry made it, or something of yours could get lost.
+        if (
+            "quarry_part" not in ob or not all(map(by_face, ob.modifiers)) or me.users > 1
+            or any(s.link == "OBJECT" for s in ob.material_slots)
+            or known != {a.name for a in me.attributes if a.name[0] != "."}
+        ):
+            continue
+
+        def read(items, prop="value", kind=np.int32, width=1):
+            a = np.empty(len(items) * width, dtype=kind)
+            items.foreach_get(prop, a)
+            return a
+
+        at, nf = {a.name: a.data for a in me.attributes}, len(me.polygons)
+        squares = len(me.loops) == nf * 4 and (np.diff(read(me.polygons, "loop_start")) == 4).all()
+        slot = read(at["material_index"])
+        if not squares or not read(at["sharp_face"], kind=bool).all() or slot.max() >= len(me.materials):
+            continue
+        co = read(at["position"], "vector", np.float32, 3).reshape(-1, 3)
+        corner = read(at[".corner_vert"]).reshape(-1, 4)
+        uv = read(me.uv_layers["UVMap"].uv, "vector", np.float32, 2).reshape(nf, -1)
+        tint = read(at["Tint"], "color_srgb", np.float32, 4).reshape(nf, 4, 4)[:, 0]
+        x, y = (np.floor(co[corner[:, 0], i] / size).astype(np.int64) for i in (0, 1))
+        cell = x << 32 | y & 0xFFFFFFFF
+        order = np.argsort(cell, kind="stable")
+        ends = np.flatnonzero(np.diff(cell[order], append=cell[order[-1]] + 1)) + 1
+        renamed, wanted = np.empty(len(co), dtype=np.int32), np.zeros(len(co), dtype=bool)
+        place = np.empty(len(me.materials), dtype=np.int32)
+        for n, part in enumerate(np.split(order, ends[:-1])):
+            c, kinds = corner[part], slot[part]
+            used = np.flatnonzero(np.bincount(kinds))
+            place[used] = np.arange(len(used))
+            wanted[c] = True
+            mine = np.flatnonzero(wanted)
+            wanted[mine] = False
+            renamed[mine] = np.arange(len(mine))
+            piece = build_mesh(
+                me.name, [me.materials[i] for i in used], co[mine].ravel(), renamed[c].ravel(),
+                uv[part].ravel(), tint[part], place[kinds],
+            )
+            if n:  # the first piece stays in the object, for whatever points at it
+                home, ob = ob.users_collection, ob.copy()
+                for coll in home:
+                    coll.objects.link(ob)
+            ob.data = piece
+        bpy.data.meshes.remove(me)
+
+
+def shoot(scene, **how):
+    """Renders. Cleaning up the grain takes room on the graphics card; without it, the processor does that."""
+    try:
+        bpy.ops.render.render(**how)
+    except RuntimeError:
+        if scene.render.engine != "CYCLES" or not getattr(scene.cycles, "denoising_use_gpu", False):
+            raise
+        scene.cycles.denoising_use_gpu = False
+        bpy.ops.render.render(**how)
 
 
 def render(out, opts):
@@ -1590,9 +1739,13 @@ def render(out, opts):
     if opts.get("engine") == "cycles":
         r.engine = "CYCLES"
         scene.cycles.samples = 48 if video else 192
+        r.use_persistent_data = video  # only what moved is sent to the card again
         use_graphics_card(scene)
-    elif video and hasattr(scene.eevee, "taa_render_samples"):
-        scene.eevee.taa_render_samples = min(scene.eevee.taa_render_samples, 16)
+    else:
+        if video and hasattr(scene.eevee, "taa_render_samples"):
+            scene.eevee.taa_render_samples = min(scene.eevee.taa_render_samples, 16)
+        shadow_room(scene)
+        cut_up(scene)
     r.use_file_extension = False
     r.filepath = out
     report(0.02)
@@ -1600,7 +1753,7 @@ def render(out, opts):
         if hasattr(r.image_settings, "media_type"):
             r.image_settings.media_type = "IMAGE"
         r.image_settings.file_format = "PNG"
-        bpy.ops.render.render(write_still=True)
+        shoot(scene, write_still=True)
     else:
         if not scene.get("quarry_animated"):  # nothing moves yet: walk around it once
             pivot = bpy.data.objects.get("Camera Pivot")
@@ -1621,7 +1774,7 @@ def render(out, opts):
             report(0.02 + 0.97 * (sc.frame_current - sc.frame_start + 1) / total)
 
         bpy.app.handlers.render_post.append(tick)
-        bpy.ops.render.render(animation=True)
+        shoot(scene, animation=True)
     report(1.0)
 
 
@@ -1788,6 +1941,6 @@ if __name__ == "__main__":
         if rest[0] == "--render":
             render(rest[1], json.loads(rest[2]))
         else:
-            main(*rest[:2])
+            main(*rest[:2], early="--early" in rest)
     else:
         register()

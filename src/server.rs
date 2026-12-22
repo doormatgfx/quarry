@@ -154,6 +154,7 @@ pub fn serve(port: u16, open: bool, jar: Option<PathBuf>) -> Result<()> {
         .route("/api/w/{id}/{dim}/probe", get(probe))
         .route("/api/w/{id}/{dim}/structures", get(structures))
         .route("/api/w/{id}/{dim}/places", get(places))
+        .route("/api/w/{id}/{dim}/spots", get(spots))
         .route("/api/w/{id}/{dim}/profile", get(profile))
         .route("/api/w/{id}/{dim}/preview", post(preview))
         .route("/api/w/{id}/{dim}/export", post(start_export))
@@ -476,12 +477,23 @@ async fn places(State(app): Shared, Path((id, dim)): Path<(String, usize)>) -> R
     ))
 }
 
+async fn spots(State(app): Shared, Path((id, dim)): Path<(String, usize)>) -> Reply<Json<Value>> {
+    let s = app.session(&id, dim)?;
+    s.scan_activity(dim);
+    let (found, [scanned, total]) = blocking(move || Ok(s.spots(dim))).await?;
+    let (list, home) = found.as_deref().map_or((&[][..], None), |f| (&f.0[..], Some(f.1)));
+    Ok(Json(json!({ "list": list, "home": home, "scanned": scanned, "total": total })))
+}
+
 #[derive(Deserialize)]
 struct Rect {
     x0: i32,
     z0: i32,
     x1: i32,
     z1: i32,
+    ceil: String,
+    #[serde(default)]
+    chests: bool,
 }
 
 async fn profile(
@@ -490,13 +502,14 @@ async fn profile(
     Query(r): Query<Rect>,
 ) -> Reply<Response> {
     let s = app.session(&id, dim)?;
+    let ceil = ceiling(&r.ceil)?;
     let _turn = app.heavy.acquire().await?;
-    let p = blocking(move || s.profile(dim, [r.x0, r.z0, r.x1, r.z1])).await?;
+    let p = blocking(move || s.profile(dim, [r.x0, r.z0, r.x1, r.z1], ceil, r.chests)).await?;
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_TYPE, "image/png".parse()?);
     h.insert(
         "x-range",
-        json!([p.lo, p.hi, p.fit[0], p.fit[1]])
+        json!([p.lo, p.hi, p.fit[0], p.fit[1], p.buried])
             .to_string()
             .parse()?,
     );
@@ -530,10 +543,10 @@ async fn preview(
         }
         a.mesh.merge = true; // fewer triangles
         let m = s.mesh(dim, &a.selection, &a.mesh, &|_, _| {})?;
-        if m.faces.len() > 6_000_000 {
+        if m.stats.faces > 6_000_000 {
             bail!(
                 "{:.1} million faces is too much for a browser preview. The export itself will still work.",
-                m.faces.len() as f32 / 1e6
+                m.stats.faces as f32 / 1e6
             );
         }
         Ok(export::preview(&s.reg.assets, &m))

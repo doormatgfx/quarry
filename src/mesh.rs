@@ -4,17 +4,23 @@
 use crate::area::Area;
 use crate::assets::TexId;
 use crate::biome::Biome;
-use crate::creatures::{self, CFace, Figure, Maker, Person, SignText};
 use crate::blocks::{
-    AIR, Baked, Category, FluidKind, JavaRandom, Registry, StateId, covered_by, hidden_by,
+    AIR, Baked, Category, FluidKind, JavaRandom, Registry, State, StateId, covered_by, hidden_by,
     plant_offset, position_seed,
 };
+use crate::chunk::Blocks;
+use crate::creatures::{self, CFace, Figure, Maker, Person, SignText};
+use crate::grid::{Frame, Grid, bits_from, neighbours};
 use crate::model::{DIRS, Mask, Quad, Tint, V3, face_axes, opposite};
+pub use crate::model::{Plant, Surface, Turns};
 use crate::store::Store;
 use anyhow::{Result, bail};
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
+use std::hash::BuildHasher;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Selection {
@@ -81,43 +87,6 @@ impl Default for MeshOptions {
     }
 }
 
-/// How much a material reacts to the season control in Blender.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Plant {
-    No,
-    Grass,
-    Leaf,
-    Evergreen,
-}
-
-/// Random texture turns that the material makes, block by block, so that the
-/// faces themselves can be joined.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Turns {
-    #[default]
-    No,
-    /// Any of the four quarter turns.
-    Quarter,
-    /// Mirrored along either side, or both.
-    Flips,
-    MirrorU,
-    MirrorV,
-    /// Upright or upside down.
-    Half,
-    /// All eight ways a square fits on itself.
-    Any,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Surface {
-    Solid,
-    Cutout,
-    Translucent,
-    Water,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Material {
     pub tex: TexId,
@@ -173,18 +142,10 @@ pub struct Extras<'a> {
     pub map: &'a (dyn Fn(i64) -> Option<Vec<u8>> + Sync),
 }
 
-impl Extras<'static> {
-    pub fn none() -> Self {
-        Self {
-            people: &[],
-            map: &|_| None,
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct Mesh {
-    pub faces: Vec<Face>,
+    /// In the order in which they were made, in handy portions.
+    pub faces: Vec<Vec<Face>>,
     pub materials: Vec<Material>,
     pub groups: Vec<String>,
     pub stands: Vec<Stand>,
@@ -244,50 +205,96 @@ impl Bits {
     fn get(&self, i: usize) -> bool {
         self.0[i >> 6] >> (i & 63) & 1 == 1
     }
-    fn clear(&mut self, i: usize) {
-        self.0[i >> 6] &= !(1 << (i & 63));
-    }
     fn set(&mut self, i: usize) {
         self.0[i >> 6] |= 1 << (i & 63);
     }
+}
+
+/// What gets asked about a state over and over, each a bit of one number.
+mod flag {
+    /// Left out by the layer and block filters, and so as good as air. States
+    /// with this one have none of the others.
+    pub const SKIP: u16 = 1;
+    pub const SOLID: u16 = 1 << 1;
+    /// Keeps rain off.
+    pub const LID: u16 = 1 << 2;
+    /// Any part of a tree, and the parts that can hold it up.
+    pub const TREE: u16 = 1 << 3;
+    pub const TRUNK: u16 = 1 << 4;
+    /// Goes when the block above it does, or the one below.
+    pub const HANGS: u16 = 1 << 5;
+    pub const LIES: u16 = 1 << 6;
+    pub const LEAVES: u16 = 1 << 7;
+    /// Nothing of it can be seen, as with the air in caves.
+    pub const EMPTY: u16 = 1 << 8;
+    /// Anything but plain air.
+    pub const BLOCK: u16 = 1 << 9;
+}
+
+fn flags_of(id: usize, s: &State, b: &Baked, skip: bool) -> u16 {
+    if skip {
+        return flag::SKIP;
+    }
+    let ends = |list: &[&str]| list.iter().any(|e| s.name.ends_with(e));
+    let covers = |d: usize| b.cover[d] == [0xffff; 16];
+    let tree = ends(&["creaking_heart", "bee_nest"])
+        || b.category == Category::Vegetation
+            && ends(&["_leaves", "_log", "_wood", "vine", "_stem", "_hyphae", "wart_block", "shroomlight"]);
+    [
+        (b.solid_cube, flag::SOLID),
+        (covers(0) || covers(1) || b.fluid.is_some(), flag::LID),
+        (tree, flag::TREE),
+        (tree && !ends(&["_leaves"]), flag::TRUNK),
+        (ends(&["hanging_moss", "weeping_vines", "weeping_vines_plant", "mangrove_propagule"]), flag::HANGS),
+        (ends(&[":snow", "_carpet", "leaf_litter"]), flag::LIES),
+        (ends(&["leaves"]), flag::LEAVES),
+        (b.parts.is_empty() && b.fluid.is_none() && !b.unsupported, flag::EMPTY),
+        (id != AIR as usize, flag::BLOCK),
+    ]
+    .into_iter()
+    .fold(0, |m, (yes, bit)| if yes { m | bit } else { m })
 }
 
 struct Scene<'a> {
     reg: &'a Registry,
     area: Area,
     baked: Vec<&'a Baked>,
-    /// With `merge`: the turns each state's model choices give its six faces.
-    turns: Vec<Option<[Turns; 6]>>,
-    /// States removed by the layer and block filters.
-    skip: Vec<bool>,
-    biomes: Vec<Biome>,
+    /// See `flag`; one for each state.
+    flags: Vec<u16>,
+    /// Whether any state is left out.
+    filtered: bool,
+    biomes: Arc<Vec<Biome>>,
     opt: &'a MeshOptions,
     /// The whole selection.
     min: [i32; 3],
     size: [i32; 3],
     /// The part of it being worked on: one tile and what its edges depend on.
-    /// `visible`, `loose` and `roof` cover just this.
     wmin: [i32; 3],
     wsize: [i32; 3],
     /// The columns this tile makes faces for: x0, z0, x1, z1.
     core: [i32; 4],
     /// Columns inside a lasso or circle.
     columns: Option<&'a Bits>,
-    visible: Option<Bits>,
+    /// Highest layer of the window that is not certain to be open air.
+    top: i32,
+    /// The window up to there, in whole sections.
+    frame: Frame,
+    /// The frame's columns that are in the selection, and in the window.
+    selected: Vec<u64>,
+    window: Vec<u64>,
+    /// Blocks that hide whatever is behind them.
+    solid: Grid,
+    /// Blocks that cannot be seen from outside, solid ones among them.
+    dark: Option<Grid>,
     /// Blocks removed by `tidy_edges`.
-    loose: Option<Bits>,
-    /// Per column: height of the highest block that keeps rain off.
+    loose: Option<Grid>,
+    /// Per column of the window: height of the highest block that keeps rain off.
     roof: Vec<i32>,
+    /// Water and lava, each still and flowing.
+    fluids: [TexId; 4],
     modern_random: bool,
     /// Blocks that wear another texture than their kind does: banners with patterns.
     swap: FxHashMap<[i32; 3], (TexId, TexId)>,
-}
-
-/// What lies on the other side of a block face.
-enum Beyond {
-    Block(StateId),
-    /// The selection ends here and the cut should be closed.
-    Cut,
 }
 
 impl Scene<'_> {
@@ -297,58 +304,83 @@ impl Scene<'_> {
             && self
                 .columns
                 .as_ref()
-                .is_none_or(|c| c.get((r[2] * self.size[0] + r[0]) as usize))
+                .is_none_or(|c| c.get(r[2] as usize * self.size[0] as usize + r[0] as usize))
     }
-    fn in_window(&self, p: [i32; 3]) -> bool {
-        (0..3).all(|i| p[i] >= self.wmin[i] && p[i] < self.wmin[i] + self.wsize[i])
+    fn in_window(&self, x: i32, z: i32) -> bool {
+        let r = [x - self.wmin[0], z - self.wmin[2]];
+        r[0] >= 0 && r[1] >= 0 && r[0] < self.wsize[0] && r[1] < self.wsize[2]
     }
     fn in_core(&self, [x, _, z]: [i32; 3]) -> bool {
         x >= self.core[0] && z >= self.core[1] && x <= self.core[2] && z <= self.core[3]
     }
-    /// Place of a block of the window in `visible` and `loose`.
-    fn index(&self, p: [i32; 3]) -> usize {
-        let r = [p[0] - self.wmin[0], p[1] - self.wmin[1], p[2] - self.wmin[2]];
-        (r[1] as usize * self.wsize[2] as usize + r[2] as usize) * self.wsize[0] as usize
-            + r[0] as usize
-    }
-    fn state(&self, [x, y, z]: [i32; 3]) -> StateId {
-        let s = self.area.get(x, y, z);
-        let loose = self
-            .loose
-            .as_ref()
-            .is_some_and(|l| {
-                self.in_window([x, y, z]) && self.inside([x, y, z]) && l.get(self.index([x, y, z]))
-            });
-        if self.skip[s as usize] || loose {
-            AIR
-        } else {
-            s
-        }
-    }
-    fn beyond(&self, p: [i32; 3]) -> Beyond {
-        if self.inside(p) || !self.opt.cut_faces {
-            Beyond::Block(self.state(p))
-        } else {
-            Beyond::Cut
-        }
-    }
     fn seen(&self, p: [i32; 3]) -> bool {
-        match &self.visible {
-            Some(v) if self.in_window(p) && self.inside(p) => v.get(self.index(p)),
-            _ => true,
-        }
+        !self.dark.as_ref().is_some_and(|d| d.get(p))
+    }
+    fn open_sky(&self, [x, y, z]: [i32; 3]) -> bool {
+        let i = (z - self.wmin[2]) as usize * self.wsize[0] as usize + (x - self.wmin[0]) as usize;
+        y >= self.roof[i]
     }
 
-    fn open_sky(&self, [x, y, z]: [i32; 3]) -> bool {
-        let (rx, rz) = (x - self.wmin[0], z - self.wmin[2]);
-        if rx < 0 || rz < 0 || rx >= self.wsize[0] || rz >= self.wsize[2] {
-            return true;
+    /// First and last row of the frame's walls that belong to the selection.
+    fn rows(&self) -> [usize; 2] {
+        [self.min[1], self.top].map(|y| (y - self.frame.min[1]) as usize)
+    }
+
+    fn has(&self, s: StateId, test: u16) -> bool {
+        self.flags[s as usize] & test != 0
+    }
+
+    fn any(&self, blocks: &Blocks, test: u16) -> bool {
+        blocks.palette().iter().any(|&s| self.has(s, test))
+    }
+
+    /// Those blocks of a section that have one of the flags in `test`, if any.
+    fn sift<'b>(&'b self, blocks: &'b Blocks, test: u16) -> Option<Sieve<'b>> {
+        if !self.any(blocks, test) {
+            return None;
         }
-        y >= self.roof[(rz * self.wsize[0] + rx) as usize]
+        Some(match blocks {
+            Blocks::Uniform(_) => Sieve::All,
+            Blocks::Few(ids, palette) => {
+                let mut hits = [0; 256];
+                palette.iter().zip(&mut hits).for_each(|(&s, hit)| *hit = self.has(s, test) as u8);
+                Sieve::Few(ids, hits)
+            }
+            Blocks::Many(ids, _) => Sieve::Many(ids, &self.flags, test),
+        })
+    }
+
+    /// The same for the 16 columns of a chunk that a wall at `z` cuts, at one height.
+    fn slice_mask(&self, cx: i32, y: i32, z: i32, test: u16) -> u16 {
+        let Some(blocks) = self.area.section(cx, y >> 4, z >> 4).filter(|b| self.any(b, test)) else {
+            return 0;
+        };
+        let row = row_at(y, z);
+        (0..16).fold(0, |m, x| m | (self.has(blocks.at(row | x), test) as u16) << x)
+    }
+
+    /// Marks every block of the frame that has one of the flags in `test`.
+    fn mark(&self, f: Frame, test: u16) -> Grid {
+        let mut g = Grid::new(f);
+        let first = f.min.map(|v| v >> 4);
+        g.bits.par_chunks_mut(f.wall() * 16).enumerate().for_each(|(cz, walls)| {
+            for (cx, sy) in (0..f.w * 4).flat_map(|x| (0..f.h / 16).map(move |y| (x, y))) {
+                let at = [cx, sy, cz].map(|v| v as i32);
+                let blocks = self.area.section(first[0] + at[0], first[1] + at[1], first[2] + at[2]);
+                let Some(sieve) = blocks.and_then(|b| self.sift(b, test)) else {
+                    continue;
+                };
+                for (z, y) in (0..16).flat_map(|z| (0..16).map(move |y| (z, y))) {
+                    let m = sieve.row(y << 8 | z << 4) as u64;
+                    walls[(z * f.h + sy * 16 + y) * f.w + cx / 4] |= m << (cx % 4 * 16);
+                }
+            }
+        });
+        g
     }
 
     /// Columns of the window within `reach` of a column outside the selection.
-    fn edge_band(&self, reach: i32) -> Option<Bits> {
+    fn edge_band(&self, reach: i32) -> Option<Vec<u64>> {
         let (w, d) = (self.wsize[0] as usize, self.wsize[2] as usize);
         let r = reach as usize;
         let (x0, z0) = (self.wmin[0] - reach, self.wmin[2] - reach);
@@ -374,269 +406,278 @@ impl Scene<'_> {
                 (0..w).map(|x| pre[x + 2 * r + 1] > pre[x]).collect()
             })
             .collect();
-        let mut out = Bits::new(w * d);
-        let mut any = false;
-        let mut pre = vec![0u32; ed + 1];
-        for x in 0..w {
-            for j in 0..ed {
-                pre[j + 1] = pre[j] + rows[j][x] as u32;
-            }
-            for z in 0..d {
-                if pre[z + 2 * r + 1] > pre[z] {
-                    out.set(z * w + x);
-                    any = true;
+        let columns: Vec<Vec<bool>> = (0..w)
+            .into_par_iter()
+            .map(|x| {
+                let mut pre = vec![0u32; ed + 1];
+                for j in 0..ed {
+                    pre[j + 1] = pre[j] + rows[j][x] as u32;
                 }
-            }
-        }
-        any.then_some(out)
+                (0..d).map(|z| pre[z + 2 * r + 1] > pre[z]).collect()
+            })
+            .collect();
+        let near = |x: i32, z: i32| {
+            self.in_window(x, z) && columns[(x - self.wmin[0]) as usize][(z - self.wmin[2]) as usize]
+        };
+        let band = self.frame.columns(near);
+        band.iter().any(|&v| v != 0).then_some(band)
     }
 
     /// Trunks and leaves at the edge of the selection that no longer reach the
     /// ground inside it. Further in than a tree is wide, every tree is whole.
-    fn find_loose(&self) -> Option<Bits> {
-        let tree: Vec<bool> = self
-            .area
-            .states
-            .iter()
-            .zip(&self.baked)
-            .map(|(s, b)| {
-                let n = s.name.as_str();
-                let part = [
-                    "_leaves",
-                    "_log",
-                    "_wood",
-                    "vine",
-                    "_stem",
-                    "_hyphae",
-                    "wart_block",
-                    "shroomlight",
-                ];
-                n.ends_with("creaking_heart")
-                    || n.ends_with("bee_nest")
-                    || b.category == Category::Vegetation && part.iter().any(|p| n.ends_with(p))
-            })
-            .collect();
-        let ends = |list: &'static [&'static str]| -> Vec<bool> {
-            let hit =
-                |s: &std::sync::Arc<crate::blocks::State>| list.iter().any(|e| s.name.ends_with(e));
-            self.area.states.iter().map(hit).collect()
-        };
-        let hangs = ends(&[
-            "hanging_moss",
-            "weeping_vines",
-            "weeping_vines_plant",
-            "mangrove_propagule",
-        ]);
-        let lies = ends(&[":snow", "_carpet", "leaf_litter"]);
-        let floats = hangs.iter().chain(&lies).any(|&b| b);
-        let band = self.edge_band(EDGE);
-        if band.is_none() && !floats {
-            return None;
-        }
-        let is_tree = |p: [i32; 3]| tree[self.state(p) as usize];
-        let [sx, sy, sz] = self.wsize;
-        let mut loose = Bits::new(sx as usize * sy as usize * sz as usize);
-        if let Some(band) = &band {
-            let near = |q: [i32; 3]| {
-                self.in_window(q)
-                    && band.get(((q[2] - self.wmin[2]) * sx + q[0] - self.wmin[0]) as usize)
+    fn find_loose(&self) -> Option<Grid> {
+        let f = self.frame;
+        let [low, high] = self.rows();
+        let mut loose = Grid::new(f);
+        if let Some(band) = self.edge_band(EDGE) {
+            let (tree, trunk) = (self.mark(f, flag::TREE), self.mark(f, flag::TRUNK));
+            // Trees further in, which stand.
+            let far = |i: usize| match i / f.w % f.h {
+                y if y < low || y > high => 0,
+                _ => {
+                    let c = i / f.wall() * f.w + i % f.w;
+                    tree.bits[i] & self.selected[c] & !(self.window[c] & band[c])
+                }
             };
-            let all: Vec<([i32; 3], bool)> = (0..sz)
-                .into_par_iter()
-                .flat_map_iter(|z| {
-                    let mut out = Vec::new();
-                    for x in (0..sx).filter(|x| band.get((z * sx + x) as usize)) {
-                        for y in 0..sy {
-                            let p = [self.wmin[0] + x, self.wmin[1] + y, self.wmin[2] + z];
-                            if !self.inside(p) || !is_tree(p) {
+            let held: Vec<(usize, u64)> = loose
+                .bits
+                .par_chunks_mut(f.wall())
+                .enumerate()
+                .flat_map_iter(|(z, wall)| {
+                    let mut held = vec![];
+                    for i in 0..f.w {
+                        let near = band[z * f.w + i] & self.window[z * f.w + i];
+                        if near == 0 {
+                            continue;
+                        }
+                        for y in low..=high {
+                            let at = (z * f.h + y) * f.w + i;
+                            let mine = tree.bits[at] & near;
+                            if mine == 0 {
                                 continue;
                             }
-                            let below = self.state([p[0], p[1] - 1, p[2]]);
-                            let trunk = !self.area.states[self.state(p) as usize]
-                                .name
-                                .ends_with("_leaves");
-                            let rooted = trunk
-                                && (y == 0
-                                    || self.baked[below as usize].solid_cube
-                                        && !tree[below as usize]);
-                            // Or it hangs on to a tree further in, which stands.
-                            let held = || {
-                                (0..27).any(|i| {
-                                    let q = [p[0] + i % 3 - 1, p[1] + i / 3 % 3 - 1, p[2] + i / 9 - 1];
-                                    self.inside(q) && !near(q) && is_tree(q)
-                                })
+                            let ground = match y == low {
+                                true => !0,
+                                false => self.solid.bits[at - f.w] & !tree.bits[at - f.w],
                             };
-                            out.push((p, rooted || held()));
+                            // Or it hangs on to one of the trees further in.
+                            let mut hold = trunk.bits[at] & ground;
+                            for row in [at - f.wall(), at, at + f.wall()].into_iter().flat_map(|r| [r - f.w, r, r + f.w]) {
+                                let v = far(row);
+                                hold |= v | v << 1 | v >> 1;
+                                if i > 0 {
+                                    hold |= far(row - 1) >> 63;
+                                }
+                                if i + 1 < f.w {
+                                    hold |= far(row + 1) << 63;
+                                }
+                            }
+                            wall[y * f.w + i] = mine & !hold;
+                            if mine & hold != 0 {
+                                held.push((at, mine & hold));
+                            }
                         }
                     }
-                    out
+                    held
                 })
                 .collect();
-            all.iter().for_each(|(p, _)| loose.set(self.index(*p)));
-            let mut stack: Vec<[i32; 3]> = all.into_iter().filter(|s| s.1).map(|s| s.0).collect();
-            stack.iter().for_each(|p| loose.clear(self.index(*p)));
-            while let Some(p) = stack.pop() {
-                for i in 0..27 {
-                    let q = [p[0] + i % 3 - 1, p[1] + i / 3 % 3 - 1, p[2] + i / 9 - 1];
-                    if self.in_window(q) && self.inside(q) && loose.get(self.index(q)) {
-                        loose.clear(self.index(q));
-                        stack.push(q);
-                    }
-                }
-            }
+            loose.unravel(held);
         }
         // Moss below and snow on top of removed leaves go with them.
-        if floats {
-            for (x, z) in (0..sz).flat_map(|z| (0..sx).map(move |x| (x, z))) {
-                let at = |y: i32| [self.wmin[0] + x, self.wmin[1] + y, self.wmin[2] + z];
-                for y in (0..sy).rev().filter(|&y| hangs[self.state(at(y)) as usize]) {
-                    if self.inside(at(y))
-                        && (!self.inside(at(y + 1)) || loose.get(self.index(at(y + 1))))
-                    {
-                        loose.set(self.index(at(y)));
-                    }
-                }
-                for y in (1..sy).filter(|&y| lies[self.state(at(y)) as usize]) {
-                    if self.inside(at(y)) && loose.get(self.index(at(y - 1))) {
-                        loose.set(self.index(at(y)));
-                    }
-                }
-            }
-        }
-        Some(loose)
-    }
-
-    /// Flood inwards from daylight (and from the cut sides) through anything
-    /// that is not a solid cube, for a limited number of steps.
-    fn find_visible(&self) -> Bits {
-        let [sx, sy, sz] = self.wsize;
-        let mut seen = Bits::new(sx as usize * sy as usize * sz as usize);
-        let open = |p: [i32; 3]| !self.baked[self.state(p) as usize].solid_cube;
-        let top = self.min[1] + sy - 1;
-        let column = |i: usize| (self.wmin[0] + i as i32 % sx, self.wmin[2] + i as i32 / sx);
-        // Per column, the lowest block that daylight falls straight into.
-        let low: Vec<i32> = (0..(sx * sz) as usize)
-            .into_par_iter()
-            .map(|i| {
-                let (wx, wz) = column(i);
-                if !self.inside([wx, top, wz])
-                    || !(top + 1..=self.area.top(wx, wz)).all(|y| open([wx, y, wz]))
-                {
-                    return top + 1;
-                }
-                let mut y = top;
-                while y >= self.min[1] && open([wx, y, wz]) {
-                    y -= 1;
-                }
-                y + 1
-            })
-            .collect();
-        let at = |x: i32, z: i32| {
-            if x < 0 || z < 0 || x >= sx || z >= sz {
-                i32::MIN
-            } else {
-                low[(z * sx + x) as usize]
-            }
-        };
-        let mut front: Vec<u32> = Vec::new();
-        for i in 0..low.len() {
-            let (x, z) = (i as i32 % sx, i as i32 / sx);
-            let (wx, wz) = column(i);
-            // All of the open air is seen, but only the blocks of it beside
-            // lower ground can lead anywhere new.
-            let beside = at(x - 1, z).max(at(x + 1, z)).max(at(x, z - 1)).max(at(x, z + 1));
-            for y in low[i]..=top {
-                let j = self.index([wx, y, wz]);
-                seen.set(j);
-                if y < beside {
-                    front.push(j as u32);
-                }
-            }
-        }
-        if self.opt.cut_faces {
-            for i in 0..low.len() {
-                let (wx, wz) = column(i);
-                if !self.inside([wx, top, wz]) {
-                    continue;
-                }
-                let rim = (2..6).any(|d| !self.inside([wx + DIRS[d][0], top, wz + DIRS[d][2]]));
-                let mut seed = |y: i32| {
-                    let j = self.index([wx, y, wz]);
-                    if !seen.get(j) && open([wx, y, wz]) {
-                        seen.set(j);
-                        front.push(j as u32);
+        if self.flags.iter().any(|v| v & (flag::HANGS | flag::LIES) != 0) {
+            let last = self.top == self.min[1] + self.size[1] - 1;
+            loose.bits.par_chunks_mut(f.wall()).enumerate().for_each(|(z, wall)| {
+                let window = &self.window[z * f.w..][..f.w];
+                let add = |wall: &mut [u64], y: usize, from: Option<usize>, test: u16| {
+                    for i in 0..f.w {
+                        let gone = from.map_or(!0, |r| wall[r * f.w + i]) & window[i];
+                        for part in (0..4).filter(|p| gone >> (p * 16) & 0xffff != 0) {
+                            let cx = (f.min[0] >> 4) + (i * 4 + part) as i32;
+                            let m = self.slice_mask(cx, f.min[1] + y as i32, f.min[2] + z as i32, test);
+                            wall[y * f.w + i] |= gone & (m as u64) << (part * 16);
+                        }
                     }
                 };
-                if rim {
-                    (self.min[1]..=top).for_each(&mut seed);
-                } else {
-                    seed(self.min[1]);
-                    seed(top);
-                }
-            }
-        }
-        let place = |j: u32| {
-            let (x, r) = (j as usize % sx as usize, j as usize / sx as usize);
-            [
-                self.wmin[0] + x as i32,
-                self.wmin[1] + (r / sz as usize) as i32,
-                self.wmin[2] + (r % sz as usize) as i32,
-            ]
-        };
-        for _ in 0..self.opt.cave_depth {
-            let mut next = Vec::new();
-            for j in front {
-                let p = place(j);
-                for d in DIRS {
-                    let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
-                    if !self.in_window(q) || !self.inside(q) {
-                        continue;
-                    }
-                    let i = self.index(q);
-                    if !seen.get(i) && open(q) {
-                        seen.set(i);
-                        next.push(i as u32);
+                for y in (low..=high).rev() {
+                    if y < high || last {
+                        add(wall, y, (y < high).then_some(y + 1), flag::HANGS);
                     }
                 }
-            }
-            if next.is_empty() {
-                break;
-            }
-            front = next;
+                for y in low + 1..=high {
+                    add(wall, y, Some(y - 1), flag::LIES);
+                }
+            });
         }
+        loose.bits.par_iter().any(|&v| v != 0).then_some(loose)
+    }
+
+    /// Columns of a wall that have something solid above the selection.
+    fn covered(&self, z: i32) -> Vec<u64> {
+        let mut out = vec![0; self.frame.w];
+        for cx in 0..self.frame.w * 4 {
+            let chunk = (self.frame.min[0] >> 4) + cx as i32;
+            let mut m = 0;
+            let mut y = self.top + 1;
+            let end = self.area.top(chunk * 16, z);
+            while y <= end && m != 0xffff {
+                match self.area.section(chunk, y >> 4, z >> 4) {
+                    Some(blocks) if self.any(blocks, flag::SOLID) => {
+                        m |= self.slice_mask(chunk, y, z, flag::SOLID);
+                        y += 1;
+                    }
+                    _ => y = (y | 15) + 1,
+                }
+            }
+            out[cx / 4] |= (m as u64) << (cx % 4 * 16);
+        }
+        out
+    }
+
+    /// Follows daylight inwards (and what comes in at the cut sides) through
+    /// anything that is not a solid cube, for a limited number of steps. What
+    /// it does not reach is dark.
+    fn find_dark(&self) -> Grid {
+        let f = self.frame;
+        let [low, high] = self.rows();
+        let mut seen = Grid::new(f);
+        seen.bits.par_chunks_mut(f.wall()).enumerate().for_each(|(z, wall)| {
+            let window = &self.window[z * f.w..][..f.w];
+            if window.iter().all(|&v| v == 0) {
+                return;
+            }
+            let solid = |y: usize, i: usize| self.solid.bits[(z * f.h + y) * f.w + i];
+            // Straight down from the sky.
+            let covered = self.covered(f.min[2] + z as i32);
+            let mut day: Vec<u64> = window.iter().zip(&covered).map(|(w, c)| w & !c).collect();
+            for y in (low..=high).rev() {
+                for (i, day) in day.iter_mut().enumerate() {
+                    *day &= !solid(y, i);
+                    wall[y * f.w + i] = *day;
+                }
+            }
+            if self.opt.cut_faces {
+                let selected = |z: usize| &self.selected[z * f.w..][..f.w];
+                for i in 0..f.w {
+                    let [west, east] = neighbours(selected(z), i);
+                    let rim = !(west & east & selected(z - 1)[i] & selected(z + 1)[i]);
+                    for y in low..=high {
+                        let from = if y == low || y == high { !0 } else { rim };
+                        wall[y * f.w + i] |= window[i] & from & !solid(y, i);
+                    }
+                }
+            }
+        });
+        seen.flood(&self.solid, &self.window, [low, high], self.opt.cave_depth);
+        seen.bits.par_chunks_mut(f.wall()).enumerate().for_each(|(z, wall)| {
+            for (y, row) in wall.chunks_mut(f.w).enumerate() {
+                let rows = if (low..=high).contains(&y) { !0 } else { 0 };
+                row.iter_mut().zip(&self.window[z * f.w..]).for_each(|(v, w)| *v = !*v & w & rows);
+            }
+        });
         seen
     }
 
-    fn tint(
-        &self,
-        t: Tint,
-        [x, y, z]: [i32; 3],
-        cache: &mut FxHashMap<(i32, i32, i32, Tint), [u8; 3]>,
-    ) -> [u8; 3] {
-        match t {
-            Tint::None => return [255; 3],
-            Tint::Fixed(c) => return c,
-            _ => {}
-        }
-        *cache.entry((x, y >> 2, z, t)).or_insert_with(|| {
-            // The same 5×5 blend the game applies at biome borders.
-            let (mut sum, mut n) = ([0u32; 3], 0);
-            for dz in -2..=2 {
-                for dx in -2..=2 {
-                    if let Some(b) = self.area.biome(x + dx, y, z + dz) {
-                        let c = self.biomes[b as usize].tint(t);
-                        (0..3).for_each(|i| sum[i] += c[i] as u32);
-                        n += 1;
+    fn find_roof(&self) -> Vec<i32> {
+        let ([x0, _, z0], [w, _, d]) = (self.wmin, self.wsize);
+        let mut roof = vec![0; w as usize * d as usize];
+        roof.par_chunks_mut(w as usize).enumerate().for_each(|(j, row)| {
+            let z = z0 + j as i32;
+            for cx in x0 >> 4..=(x0 + w - 1) >> 4 {
+                let at = |x: i32| usize::try_from(cx * 16 + x - x0).ok().filter(|i| *i < w as usize);
+                let mut left = (0..16).filter(|x| at(*x).is_some()).fold(0u16, |m, x| m | 1 << x);
+                let mut y = self.area.top(cx * 16, z);
+                let mut found = |m: u16, y: i32| {
+                    (0..16).filter(|x| m >> x & 1 == 1).for_each(|x| row[at(x).unwrap()] = y);
+                };
+                while left != 0 && y > self.min[1] {
+                    match self.area.section(cx, y >> 4, z >> 4) {
+                        Some(blocks) if self.any(blocks, flag::LID) => {
+                            let mut m = self.slice_mask(cx, y, z, flag::LID) & left;
+                            if m != 0 && let Some(l) = &self.loose {
+                                m &= !l.from(cx * 16, y, z) as u16;
+                            }
+                            found(m, y);
+                            left &= !m;
+                            y -= 1;
+                        }
+                        _ => y = ((y & !15) - 1).max(self.min[1]),
                     }
                 }
+                found(left, y);
             }
-            if n == 0 {
-                [255; 3]
-            } else {
-                sum.map(|s| (s / n) as u8)
-            }
-        })
+        });
+        roof
     }
+
+    /// What a tint comes down to in the 16 × 16 columns of a section, for
+    /// four layers of blocks at a time.
+    fn blend(&self, [x0, _, z0]: [i32; 3], y: i32, t: Tint) -> Shades {
+        // The same 5×5 blend the game applies at biome borders.
+        let near: [[Option<u16>; 20]; 20] = std::array::from_fn(|z| {
+            std::array::from_fn(|x| self.area.biome(x0 - 2 + x as i32, y, z0 - 2 + z as i32))
+        });
+        let color = |b: u16| self.biomes[b as usize].tint(t);
+        let mut kinds = near.iter().flatten().flatten();
+        match kinds.next() {
+            Some(&b) if kinds.all(|&k| k == b) => return Shades::Same(color(b)),
+            _ => {}
+        }
+        let colors = near.map(|row| row.map(|b| b.map(color)));
+        let rows: [[[u32; 4]; 16]; 20] = std::array::from_fn(|z| {
+            std::array::from_fn(|x| {
+                colors[z][x..x + 5].iter().flatten().fold([0; 4], |s, c| {
+                    [s[0] + c[0] as u32, s[1] + c[1] as u32, s[2] + c[2] as u32, s[3] + 1]
+                })
+            })
+        });
+        Shades::Each(Box::new(std::array::from_fn(|i| {
+            let (x, z) = (i % 16, i / 16);
+            let s = rows[z..z + 5].iter().fold([0; 4], |s, r| std::array::from_fn(|k| s[k] + r[x][k]));
+            match s[3] {
+                0 => [255; 3],
+                n => [0, 1, 2].map(|k| (s[k] / n) as u8),
+            }
+        })))
+    }
+}
+
+/// Tells which blocks of a section pass a test.
+enum Sieve<'a> {
+    All,
+    /// With what the test says of each state in the palette.
+    Few(&'a [u8; 4096], [u8; 256]),
+    /// With the flags of all states, and the ones that count.
+    Many(&'a [StateId; 4096], &'a [u16], u16),
+}
+
+impl Sieve<'_> {
+    /// One bit for each of the 16 blocks from place `i` on.
+    fn row(&self, i: usize) -> u16 {
+        let mask = |hits: [u16; 16]| hits.iter().rev().fold(0, |m, hit| m << 1 | hit);
+        let row = i..i + 16;
+        match self {
+            Sieve::All => 0xffff,
+            Sieve::Few(ids, hits) => {
+                let ids: &[u8; 16] = ids[row].try_into().unwrap();
+                mask(ids.map(|id| hits[id as usize] as u16))
+            }
+            Sieve::Many(ids, flags, test) => {
+                let ids: &[StateId; 16] = ids[row].try_into().unwrap();
+                mask(ids.map(|s| (flags[s as usize] & test != 0) as u16))
+            }
+        }
+    }
+}
+
+/// Place of a row of 16 blocks in its section.
+fn row_at(y: i32, z: i32) -> usize {
+    ((y & 15) << 8 | (z & 15) << 4) as usize
+}
+
+enum Shades {
+    Same([u8; 3]),
+    /// By z, then x.
+    Each(Box<[[u8; 3]; 256]>),
 }
 
 /// Output of one 16³ section, with section-local material and group tables.
@@ -650,22 +691,6 @@ struct Part {
     lights: Vec<([i32; 3], StateId)>,
     blocks: u64,
     unsupported: FxHashMap<StateId, u64>,
-    merge: FxHashMap<MergeKey, Mask>,
-    /// Faces waiting in `merge`.
-    waiting: u32,
-}
-
-#[derive(PartialEq, Eq, Hash, Clone, Copy)]
-struct MergeKey {
-    dir: u8,
-    /// Plane position: whole blocks from the section's corner, and the rest as float bits.
-    plane: (i32, u32),
-    mat: u32,
-    group: u32,
-    tint: [u8; 3],
-    sky: bool,
-    /// Texture corner for each end of the two in-plane axes.
-    turn: [i8; 6],
 }
 
 impl Part {
@@ -709,9 +734,10 @@ pub fn in_pieces(sel: &Selection) -> bool {
     (0..3).step_by(2).any(|i| sel.max[i] - sel.min[i] + 1 > whole)
 }
 
-/// Takes the faces of one tile. The mesh holds everything else found so far;
-/// the pair is the tile's place in the grid, when there is more than one.
-pub type Sink<'a> = dyn FnMut(&Mesh, Vec<Face>, Option<[i32; 2]>) -> Result<()> + 'a;
+/// Takes the faces of one tile, as portions of any size. The mesh holds
+/// everything else found so far; the pair is the tile's place in the grid, when
+/// there is more than one.
+pub type Sink<'a> = dyn FnMut(&Mesh, Vec<Vec<Face>>, Option<[i32; 2]>) -> Result<()> + 'a;
 
 /// Names given and mobs skipped so far, across tiles.
 #[derive(Default)]
@@ -729,18 +755,12 @@ pub fn build(
     extras: &Extras,
     progress: &(dyn Fn(&str, f32) + Sync),
 ) -> Result<Mesh> {
-    let mut parts: Vec<Vec<Face>> = Vec::new();
+    let mut all: Vec<Vec<Face>> = Vec::new();
     let mut out = build_tiles(reg, dir, sel, opt, extras, progress, &mut |_, faces, _| {
-        parts.push(faces);
+        all.extend(faces);
         Ok(())
     })?;
-    out.faces = if parts.len() == 1 {
-        parts.pop().unwrap()
-    } else {
-        let mut all = Vec::with_capacity(parts.iter().map(Vec::len).sum());
-        parts.into_iter().for_each(|p| all.extend(p));
-        all
-    };
+    out.faces = all;
     Ok(out)
 }
 
@@ -827,188 +847,218 @@ pub fn build_tiles(
     let (mut mat_ix, mut group_ix) = (FxHashMap::default(), FxHashMap::default());
     let mut unsupported: FxHashMap<String, u64> = FxHashMap::default();
     let mut tally = Tally::default();
-    let mut regions = crate::area::Regions::default();
+    let fluid = |(kind, flowing)| reg.fluid_texture(kind, flowing);
+    let fluids = [FluidKind::Water, FluidKind::Lava].map(|k| [fluid((k, false)), fluid((k, true))]);
+    let fluids = [fluids[0][0], fluids[0][1], fluids[1][0], fluids[1][1]];
     let (mut found, mut total) = (false, 0usize);
     let wants = |layer: &str| !opt.skip_layers.iter().any(|l| l.eq_ignore_ascii_case(layer));
     let count = cores.len();
-    for (t, (place, core)) in cores.iter().enumerate() {
-        let piece = format!("Piece {} of {count}", t + 1);
-        // One bar for the whole job when it comes in pieces.
-        let say = |stage: &str, f: f32, of: [f32; 2]| {
-            if split {
-                progress(&piece, (t as f32 + of[0] + f * (of[1] - of[0])) / count as f32)
-            } else {
-                progress(stage, f)
-            }
-        };
-        let (wlo, whi) = if split {
-            (
-                [min[0].max(core[0] - margin), min[2].max(core[1] - margin)],
-                [max[0].min(core[2] + margin), max[2].min(core[3] + margin)],
-            )
+    // One bar for the whole job when it comes in pieces.
+    let say = |t: usize, stage: &str, f: f32, of: [f32; 2]| {
+        if split {
+            let piece = format!("Piece {} of {count}", t + 1);
+            progress(&piece, (t as f32 + of[0] + f * (of[1] - of[0])) / count as f32)
         } else {
-            ([min[0], min[2]], [max[0], max[2]])
-        };
-        say("Reading chunks", 0.0, [0.0, 0.45]);
-        let area = Area::load_with(
-            reg,
-            dir,
-            [wlo[0] - 2, wlo[1] - 2, whi[0] + 2, whi[1] + 2],
-            min[1] - 1,
-            true,
-            &|f| say("Reading chunks", f, [0.0, 0.45]),
-            &mut regions,
-        )?;
-        if area.range().is_none() {
-            continue;
+            progress(stage, f)
         }
-        found = true;
-        say("Preparing blocks", 0.0, [0.45, 0.5]);
-        let states = area.states.clone();
-        let baked: Vec<&Baked> = states.par_iter().map(|s| reg.baked(s)).collect();
-        let skip = states
-            .iter()
-            .zip(&baked)
-            .map(|(s, b)| {
-                !s.air
-                    && (opt
-                        .skip_layers
-                        .iter()
-                        .any(|l| l.eq_ignore_ascii_case(b.category.label()))
-                        || opt
-                            .skip_blocks
+    };
+    // The columns that a tile looks at.
+    let window = |core: &[i32; 4]| {
+        if !split {
+            return *core;
+        }
+        [
+            min[0].max(core[0] - margin),
+            min[2].max(core[1] - margin),
+            max[0].min(core[2] + margin),
+            max[2].min(core[3] + margin),
+        ]
+    };
+    // While one tile is being built and written, the next is already read.
+    let waiting = AtomicUsize::new(0);
+    let (hand_over, next) = std::sync::mpsc::sync_channel(0);
+    let read = || {
+        // Gone when this ends, also when it ends badly.
+        let hand_over = hand_over;
+        let mut regions = crate::area::Regions::default();
+        for (t, (_, core)) in cores.iter().enumerate() {
+            let [x0, z0, x1, z1] = window(core);
+            let tell = |f: f32| {
+                if waiting.load(Relaxed) == t {
+                    say(t, "Reading chunks", f, [0.0, 0.45]);
+                }
+            };
+            let around = [x0 - 2, z0 - 2, x1 + 2, z1 + 2];
+            let area = Area::load_with(reg, dir, around, min[1] - 1, true, &tell, &mut regions);
+            if hand_over.send(area).is_err() {
+                break;
+            }
+        }
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        // Taken along, so that the reader notices when this side gives up.
+        let next = next;
+        scope.spawn(read);
+        for (t, (place, core)) in cores.iter().enumerate() {
+            let say = |stage: &str, f: f32, of: [f32; 2]| say(t, stage, f, of);
+            let [wx0, wz0, wx1, wz1] = window(core);
+            waiting.store(t, Relaxed);
+            say("Reading chunks", 0.0, [0.0, 0.45]);
+            // Only a panic over there ends it early, and that one gets passed on.
+            let Ok(area) = next.recv() else { break };
+            let area = area?;
+            if area.range().is_none() {
+                continue;
+            }
+            found = true;
+            say("Preparing blocks", 0.0, [0.45, 0.5]);
+            let states = area.states.clone();
+            let baked: Vec<&Baked> = states.par_iter().map(|s| reg.baked(s)).collect();
+            let flags: Vec<u16> = states
+                .par_iter()
+                .zip(&baked)
+                .enumerate()
+                .map(|(id, (s, b))| {
+                    let skip = !s.air
+                        && (opt
+                            .skip_layers
                             .iter()
-                            .any(|p| glob(p.trim(), s.short()) || glob(p.trim(), &s.name)))
-            })
-            .collect();
-        let modern_random = area.data_version >= 4325;
-        out.stats.missing_chunks += area.missing_in(*core);
-        let wmin = [wlo[0], min[1], wlo[1]];
-        let wsize = [whi[0] - wlo[0] + 1, size[1], whi[1] - wlo[1] + 1];
-        let turns = match opt.merge {
-            true => baked.iter().map(|b| turns_of(b)).collect(),
-            false => vec![],
-        };
-        let mut sc = Scene {
-            reg,
-            area,
-            baked,
-            turns,
-            skip,
-            biomes: reg.biomes.snapshot(),
-            opt,
-            min,
-            size,
-            wmin,
-            wsize,
-            core: *core,
-            columns: columns.as_ref(),
-            visible: None,
-            loose: None,
-            roof: vec![],
-            modern_random,
-            swap: Default::default(),
-        };
-        let maker = Maker {
-            reg,
-            origin: min,
-            map: extras.map,
-        };
-        if wants("details") {
-            sc.swap = banner_swaps(&sc, &maker);
-        }
-        if opt.tidy_edges {
-            sc.loose = sc.find_loose();
-        }
-        sc.roof = (0..wsize[0] * wsize[2])
-            .into_par_iter()
-            .map(|i| {
-                let (x, z) = (wmin[0] + i % wsize[0], wmin[2] + i / wsize[0]);
-                let mut y = sc.area.top(x, z);
-                while y > min[1] {
-                    let b = sc.baked[sc.state([x, y, z]) as usize];
-                    if b.cover[1] == [0xffff; 16] || b.cover[0] == [0xffff; 16] || b.fluid.is_some() {
-                        break;
+                            .any(|l| l.eq_ignore_ascii_case(b.category.label()))
+                            || opt
+                                .skip_blocks
+                                .iter()
+                                .any(|p| glob(p.trim(), s.short()) || glob(p.trim(), &s.name)));
+                    flags_of(id, s, b, skip)
+                })
+                .collect();
+            let modern_random = area.data_version >= 4325;
+            out.stats.missing_chunks += area.missing_in(*core);
+            let wmin = [wx0, min[1], wz0];
+            let wsize = [wx1 - wx0 + 1, size[1], wz1 - wz0 + 1];
+            // There is nothing but open air above the highest block.
+            let top = max[1].min(area.ceiling() + 1).max(min[1]);
+            let frame = Frame::around(wmin, [wx1, top, wz1]);
+            let mut sc = Scene {
+                reg,
+                area,
+                baked,
+                filtered: flags.iter().any(|f| f & flag::SKIP != 0),
+                flags,
+                biomes: reg.biomes.snapshot(),
+                opt,
+                min,
+                size,
+                wmin,
+                wsize,
+                core: *core,
+                columns: columns.as_ref(),
+                top,
+                frame,
+                selected: vec![],
+                window: vec![],
+                solid: Grid::new(frame),
+                dark: None,
+                loose: None,
+                roof: vec![],
+                fluids,
+                modern_random,
+                swap: Default::default(),
+            };
+            sc.selected = frame.columns(|x, z| sc.inside([x, min[1], z]));
+            sc.window = frame.columns(|x, z| sc.in_window(x, z) && sc.inside([x, min[1], z]));
+            sc.solid = sc.mark(frame, flag::SOLID);
+            let maker = Maker {
+                reg,
+                origin: min,
+                map: extras.map,
+            };
+            if wants("details") {
+                sc.swap = banner_swaps(&sc, &maker);
+            }
+            if opt.tidy_edges {
+                sc.loose = sc.find_loose();
+            }
+            if let Some(loose) = &sc.loose {
+                sc.solid.bits.par_iter_mut().zip(&loose.bits).for_each(|(s, l)| *s &= !l);
+            }
+            sc.roof = sc.find_roof();
+            if opt.hide_caves {
+                say("Finding what is visible", 0.0, [0.5, 0.6]);
+                sc.dark = Some(sc.find_dark());
+            }
+
+            let mut sections = Vec::new();
+            for sy in min[1] >> 4..=top >> 4 {
+                for sz in core[1] >> 4..=core[3] >> 4 {
+                    for sx in core[0] >> 4..=core[2] >> 4 {
+                        sections.push([sx, sy, sz]);
                     }
-                    y -= 1;
-                }
-                y
-            })
-            .collect();
-        if opt.hide_caves {
-            say("Finding what is visible", 0.0, [0.5, 0.6]);
-            sc.visible = Some(sc.find_visible());
-        }
-
-        let mut sections = Vec::new();
-        for sy in min[1] >> 4..=max[1] >> 4 {
-            for sz in core[1] >> 4..=core[3] >> 4 {
-                for sx in core[0] >> 4..=core[2] >> 4 {
-                    sections.push([sx, sy, sz]);
                 }
             }
-        }
-        let all = sections.len();
-        let done = std::sync::atomic::AtomicUsize::new(0);
-        let parts: Vec<Part> = sections
-            .par_iter()
-            .map(|s| {
-                let p = mesh_section(&sc, *s);
-                let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n % 128 == 0 {
-                    say("Building faces", n as f32 / all as f32, [0.6, 1.0]);
-                }
-                p
-            })
-            .collect();
+            let all = sections.len();
+            let done = AtomicUsize::new(0);
+            let mut parts: Vec<Part> = sections
+                .par_iter()
+                .map_init(Desk::new, |desk, s| {
+                    let p = mesh_section(&sc, desk, *s);
+                    let n = done.fetch_add(1, Relaxed);
+                    if n % 128 == 0 {
+                        say("Building faces", n as f32 / all as f32, [0.6, 1.0]);
+                    }
+                    p
+                })
+                .collect();
 
-        // Stitch the sections together under shared material and group numbers.
-        let mut light_blocks = Vec::new();
-        out.faces
-            .reserve_exact(parts.iter().map(|p| p.faces.len()).sum());
-        for p in parts {
-            let mats: Vec<u32> = p
-                .mats
-                .iter()
-                .map(|m| {
-                    *mat_ix.entry(*m).or_insert_with(|| {
-                        out.materials.push(*m);
-                        out.materials.len() as u32 - 1
+            // Stitch the sections together under shared material and group numbers.
+            let mut light_blocks = Vec::new();
+            let mut numbers: Vec<[Vec<u32>; 2]> = Vec::with_capacity(parts.len());
+            for p in &mut parts {
+                let mats: Vec<u32> = p
+                    .mats
+                    .iter()
+                    .map(|m| {
+                        *mat_ix.entry(*m).or_insert_with(|| {
+                            out.materials.push(*m);
+                            out.materials.len() as u32 - 1
+                        })
                     })
-                })
-                .collect();
-            let groups: Vec<u32> = p
-                .groups
-                .into_iter()
-                .map(|g| {
-                    *group_ix.entry(g.clone()).or_insert_with(|| {
-                        out.groups.push(g);
-                        out.groups.len() as u32 - 1
+                    .collect();
+                let groups: Vec<u32> = std::mem::take(&mut p.groups)
+                    .into_iter()
+                    .map(|g| {
+                        *group_ix.entry(g.clone()).or_insert_with(|| {
+                            out.groups.push(g);
+                            out.groups.len() as u32 - 1
+                        })
                     })
-                })
-                .collect();
-            out.faces.extend(p.faces.into_iter().map(|mut f| {
-                f.mat = mats[f.mat as usize];
-                f.group = groups[f.group as usize];
-                f
-            }));
-            light_blocks.extend(p.lights);
-            out.stats.blocks += p.blocks;
-            for (s, n) in p.unsupported {
-                *unsupported
-                    .entry(states[s as usize].short().to_string())
-                    .or_default() += n;
+                    .collect();
+                numbers.push([mats, groups]);
+                light_blocks.append(&mut p.lights);
+                out.stats.blocks += p.blocks;
+                for (s, n) in p.unsupported.drain() {
+                    *unsupported
+                        .entry(states[s as usize].short().to_string())
+                        .or_default() += n;
+                }
+            }
+            parts.par_iter_mut().zip(&numbers).for_each(|(p, [mats, groups])| {
+                for f in &mut p.faces {
+                    f.mat = mats[f.mat as usize];
+                    f.group = groups[f.group as usize];
+                }
+            });
+            out.faces.extend(parts.into_iter().map(|p| p.faces).filter(|f| !f.is_empty()));
+            out.lights.extend(cluster_lights(&sc, light_blocks));
+            add_figures(&sc, &maker, extras, &wants, &mut out, &mut mat_ix, &mut group_ix, &mut tally);
+            drop(sc);
+            let faces = std::mem::take(&mut out.faces);
+            total += faces.iter().map(Vec::len).sum::<usize>();
+            if !faces.is_empty() {
+                sink(&out, faces, split.then_some(*place))?;
             }
         }
-        out.lights.extend(cluster_lights(&sc, light_blocks));
-        add_figures(&sc, &maker, extras, &wants, &mut out, &mut mat_ix, &mut group_ix, &mut tally);
-        drop(sc);
-        let faces = std::mem::take(&mut out.faces);
-        total += faces.len();
-        if !faces.is_empty() {
-            sink(&out, faces, split.then_some(*place))?;
-        }
-    }
+        Ok(())
+    })?;
     if !found {
         bail!("there is nothing generated in that area yet");
     }
@@ -1144,6 +1194,7 @@ fn stand_figures(
 ) {
     // Past a few hundred, one object each would only clutter the file.
     let crowd = figures.len() > 600;
+    let mut faces = Vec::new();
     for fig in figures {
         match fig.kind {
             "Players" => out.stats.players += 1,
@@ -1197,7 +1248,7 @@ fn stand_figures(
                 out.materials.push(m);
                 out.materials.len() as u32 - 1
             });
-            out.faces.push(Face {
+            faces.push(Face {
                 p,
                 uv,
                 tint,
@@ -1206,6 +1257,9 @@ fn stand_figures(
                 group,
             });
         }
+    }
+    if !faces.is_empty() {
+        out.faces.push(faces);
     }
 }
 
@@ -1304,7 +1358,7 @@ mod zoo {
         for (i, (id, data)) in all.iter().enumerate() {
             let pos = [(i % 10) as f64 * 4.0 + 0.5, 0.0, (i / 10) as f64 * 5.0 + 0.5];
             let pos = if matches!(*id, "item_frame" | "painting") { [pos[0], 1.5, pos[2]] } else { pos };
-            let t = Thing { id: id.to_string(), pos, yaw: 0.0, pitch: 0.0, data: data.clone() };
+            let t = Thing { id: id.to_string(), pos, yaw: 0.0, data: data.clone() };
             match maker.thing(&t) {
                 Some(mut f) => {
                     let n = seen.entry(id).or_default();
@@ -1334,95 +1388,385 @@ mod zoo {
         let mut mesh = Mesh { size: [40, 4, 45], ..Default::default() };
         stand_figures(&s.reg, figures, &mut mesh, &mut FxHashMap::default(), &mut FxHashMap::default(), &mut FxHashMap::default());
         let eo = crate::export::ExportOptions { name: "zoo".into(), out_dir: Some(out_dir.into()), raw: true, ..Default::default() };
-        let out = crate::export::run(&s.reg, mesh, &eo, json!({}), &|_, _| {}).unwrap();
+        let mut feed = |sink: &mut Sink| {
+            let faces = std::mem::take(&mut mesh.faces);
+            sink(&mesh, faces, None)?;
+            Ok(std::mem::take(&mut mesh))
+        };
+        let out = crate::export::run(&s.reg, &eo, json!({}), &|_, _| {}, &mut feed).unwrap();
         println!("{:?} {:?}", out.files, out.notes);
     }
 }
 
-fn mesh_section(sc: &Scene, [sx, sy, sz]: [i32; 3]) -> Part {
-    let mut out = Part::default();
-    if let Some(s) = sc.area.uniform(sx, sy, sz)
-        && (s == AIR || sc.skip[s as usize])
-    {
-        return out;
+/// Blocks along each side of `Near`.
+const SIDE: usize = 18;
+const ROWS: usize = SIDE * SIDE;
+/// From a block to its neighbours in `Near`: by index, by row, and by bit within a row.
+const STEP: [isize; 6] = [-(ROWS as isize), ROWS as isize, -(SIDE as isize), SIDE as isize, -1, 1];
+const ROW_STEP: [isize; 6] = [-(SIDE as isize), SIDE as isize, -1, 1, 0, 0];
+const BIT_STEP: [i32; 6] = [0, 0, 0, 0, -1, 1];
+
+/// One section and a layer of blocks around it, copied together so that its
+/// neighbours are as quick to look at as the section itself. Rows run along x,
+/// then come z and y.
+struct Near {
+    /// The blocks as they are in the world, and what the filters leave of them.
+    raw: Vec<StateId>,
+    ids: Vec<StateId>,
+    // One bit per block of a row.
+    solid: [u32; ROWS],
+    dark: [u32; ROWS],
+    selected: [u32; ROWS],
+    /// Neighbours that count as a cut through the ground.
+    cut: [u32; ROWS],
+}
+
+impl Near {
+    fn new() -> Self {
+        Self {
+            raw: vec![AIR; ROWS * SIDE],
+            ids: vec![AIR; ROWS * SIDE],
+            solid: [0; ROWS],
+            dark: [0; ROWS],
+            selected: [0; ROWS],
+            cut: [0; ROWS],
+        }
     }
-    let base = [sx * 16, sy * 16, sz * 16];
-    let lo: [i32; 3] = std::array::from_fn(|i| base[i].max(sc.min[i]));
-    let hi: [i32; 3] = std::array::from_fn(|i| (base[i] + 15).min(sc.min[i] + sc.size[i] - 1));
-    let mut tints = FxHashMap::default();
-    let chunk_name = (sc.opt.group == Grouping::Chunks).then(|| format!("Chunk {sx} {sz}"));
-    for y in lo[1]..=hi[1] {
-        for z in lo[2]..=hi[2] {
-            for x in lo[0]..=hi[0] {
-                let pos = [x, y, z];
-                let id = sc.state(pos);
-                if id == AIR || !sc.inside(pos) {
-                    continue;
-                }
-                let b = sc.baked[id as usize];
-                out.blocks += 1;
-                if b.unsupported {
-                    *out.unsupported.entry(id).or_default() += 1;
-                }
-                let around: [[i32; 3]; 6] = DIRS.map(|d| [x + d[0], y + d[1], z + d[2]]);
-                if b.solid_cube
-                    && around.iter().all(|&n| match sc.beyond(n) {
-                        Beyond::Block(s) => sc.baked[s as usize].solid_cube || !sc.seen(n),
-                        Beyond::Cut => false,
-                    })
-                {
-                    continue;
-                }
-                let state = &sc.area.states[id as usize];
-                let group = match (&chunk_name, sc.opt.group) {
-                    (Some(n), _) => out.group(n),
-                    (_, Grouping::Layers) => out.group(b.category.label()),
-                    (_, Grouping::Blocks) => out.group(state.short()),
-                    _ => out.group("World"),
-                };
-                let first = out.faces.len();
-                let merged = out.waiting;
-                block_faces(sc, &mut out, pos, id, &around, group, base, &mut tints);
-                if b.fluid.is_some() {
-                    let g = match sc.opt.group {
-                        Grouping::Layers if b.category != Category::Lava => out.group("Water"),
-                        Grouping::Blocks if b.category != Category::Lava => out.group("water"),
-                        _ => group,
-                    };
-                    let hide = sc
-                        .opt
-                        .skip_layers
-                        .iter()
-                        .any(|l| l.eq_ignore_ascii_case("water"))
-                        && b.fluid.unwrap().kind == FluidKind::Water;
-                    if !hide {
-                        fluid_faces(sc, &mut out, pos, id, g, base, &mut tints);
+
+    /// Everything but the blocks, for the section at `base`.
+    fn mask(&mut self, sc: &Scene, base: [i32; 3]) {
+        let [x, y0, z0] = base.map(|v| v - 1);
+        let whole = |v: u64| v as u32 & ((1 << SIDE) - 1);
+        let columns: [u32; SIDE] = std::array::from_fn(|j| {
+            let row = usize::try_from(z0 + j as i32 - sc.frame.min[2]).ok();
+            let row = row.and_then(|r| sc.selected.get(r * sc.frame.w..(r + 1) * sc.frame.w));
+            whole(row.map_or(0, |r| bits_from(r, x - sc.frame.min[0])))
+        });
+        for r in 0..ROWS {
+            let (y, z) = (y0 + (r / SIDE) as i32, z0 + (r % SIDE) as i32);
+            self.solid[r] = whole(sc.solid.from(x, y, z));
+            self.dark[r] = sc.dark.as_ref().map_or(0, |d| whole(d.from(x, y, z)));
+            let within = y >= sc.min[1] && y < sc.min[1] + sc.size[1];
+            self.selected[r] = if within { columns[r % SIDE] } else { 0 };
+            self.cut[r] = if sc.opt.cut_faces { whole(!self.selected[r] as u64) } else { 0 };
+        }
+    }
+
+    /// The blocks themselves.
+    fn fill(&mut self, sc: &Scene, base: [i32; 3]) {
+        let [sx, sy, sz] = base.map(|v| v >> 4);
+        // Block 0 lies in the section before, 17 in the one after.
+        let spans = [(15usize, 0usize, 1usize), (0, 1, 16), (0, 17, 1)];
+        for (dy, &(fy, ty, ny)) in spans.iter().enumerate() {
+            for (dz, &(fz, tz, nz)) in spans.iter().enumerate() {
+                for (dx, &(fx, tx, nx)) in spans.iter().enumerate() {
+                    let at = [sx + dx as i32 - 1, sy + dy as i32 - 1, sz + dz as i32 - 1];
+                    let blocks = sc.area.section(at[0], at[1], at[2]).unwrap_or(&Blocks::Uniform(AIR));
+                    for (y, z) in (0..ny).flat_map(|y| (0..nz).map(move |z| (y, z))) {
+                        let to = &mut self.raw[(ty + y) * ROWS + (tz + z) * SIDE + tx..][..nx];
+                        blocks.copy((fy + y) << 8 | (fz + z) << 4 | fx, to);
                     }
                 }
-                if b.emit >= 7
-                    && (out.faces.len() > first || out.waiting > merged || b.solid_cube)
-                {
-                    out.lights.push((pos, id));
+            }
+        }
+        self.ids.copy_from_slice(&self.raw);
+        if sc.filtered {
+            for s in &mut self.ids {
+                *s = if sc.flags[*s as usize] & flag::SKIP != 0 { AIR } else { *s };
+            }
+        }
+        if let Some(loose) = &sc.loose {
+            for (r, row) in self.ids.chunks_mut(SIDE).enumerate() {
+                let (y, z) = (base[1] - 1 + (r / SIDE) as i32, base[2] - 1 + (r % SIDE) as i32);
+                let gone = loose.from(base[0] - 1, y, z);
+                for (_, s) in row.iter_mut().enumerate().filter(|(x, _)| gone >> x & 1 == 1) {
+                    *s = AIR;
                 }
             }
         }
     }
-    if sc.opt.join || sc.opt.merge {
-        stack(&mut out.faces);
+}
+
+/// A block being turned into faces: where it is, and its place in `Near`.
+#[derive(Clone, Copy)]
+struct Spot {
+    pos: [i32; 3],
+    local: [i32; 3],
+    /// Index, row and bit.
+    i: usize,
+    row: usize,
+    bit: i32,
+}
+
+impl Spot {
+    fn index(&self, d: usize) -> usize {
+        self.i.wrapping_add_signed(STEP[d])
     }
-    flush_merged(sc, &mut out, base);
+    /// The bit of one of the six neighbours in one of the masks.
+    fn beside(&self, mask: &[u32; ROWS], d: usize) -> bool {
+        mask[self.row.wrapping_add_signed(ROW_STEP[d])] >> (self.bit + BIT_STEP[d]) & 1 == 1
+    }
+    fn on(&self, mask: &[u32; ROWS]) -> bool {
+        mask[self.row] >> self.bit & 1 == 1
+    }
+}
+
+/// What a thread keeps from one section to the next, mostly for its memory.
+struct Desk {
+    near: Near,
+    /// By tint, then by layers of four blocks.
+    shades: [Option<Shades>; 16],
+    /// Whole faces waiting to be joined, by all that they must have in common.
+    flat: FxHashMap<u128, u32>,
+    flats: Vec<(u128, Mask)>,
+    /// The last one used in each direction: the next is often the same.
+    last: [(u128, u32); 6],
+    /// Material numbers by the address of the quad that asks for them.
+    mats: [(usize, u32); 64],
+    stacks: Vec<(u64, i32, u32)>,
+}
+
+impl Desk {
+    fn new() -> Self {
+        Self {
+            near: Near::new(),
+            shades: Default::default(),
+            flat: Default::default(),
+            flats: vec![],
+            last: [(u128::MAX, 0); 6],
+            mats: [(0, 0); 64],
+            stacks: vec![],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.shades.fill_with(|| None);
+        self.flat.clear();
+        self.flats.clear();
+        self.last = [(u128::MAX, 0); 6];
+        self.mats = [(0, 0); 64];
+    }
+
+    fn tint(&mut self, sc: &Scene, base: [i32; 3], at: &Spot, t: Tint) -> [u8; 3] {
+        let kind = match t {
+            Tint::None => return [255; 3],
+            Tint::Fixed(c) => return c,
+            Tint::Grass => 0,
+            Tint::Foliage => 1,
+            Tint::DryFoliage => 2,
+            Tint::Water => 3,
+        };
+        let [x, y, z] = at.local;
+        let s = &mut self.shades[kind * 4 + (y >> 2) as usize];
+        match s.get_or_insert_with(|| sc.blend(base, at.pos[1], t)) {
+            Shades::Same(c) => *c,
+            Shades::Each(all) => all[(z << 4 | x) as usize],
+        }
+    }
+
+    /// Marks one whole block face, `rest` along the face's axis from the block's corner.
+    fn add_flat(&mut self, dir: u8, local: [i32; 3], rest: f32, turn: [i8; 6], look: Look) {
+        let axis = [1, 2, 0][dir as usize / 2];
+        let (a, b) = face_axes(axis);
+        let key = pack(dir, local[axis], rest, turn, look);
+        let last = &mut self.last[dir as usize];
+        if last.0 != key {
+            let i = *self.flat.entry(key).or_insert_with(|| {
+                self.flats.push((key, [0; 16]));
+                self.flats.len() as u32 - 1
+            });
+            *last = (key, i);
+        }
+        self.flats[last.1 as usize].1[local[b] as usize] |= 1 << local[a];
+    }
+}
+
+/// What faces must have in common to be joined, besides where they are.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Look {
+    mat: u32,
+    group: u32,
+    tint: [u8; 3],
+    sky: bool,
+}
+
+/// All that whole faces must have in common, in one number. Sorted by it, they
+/// come by material, group, direction, plane, tint, sky and turn.
+fn pack(dir: u8, plane: i32, rest: f32, turn: [i8; 6], l: Look) -> u128 {
+    let parts = [
+        (l.mat, 20),
+        (l.group, 20),
+        (dir as u32, 3),
+        (plane as u32, 4),
+        (rest.to_bits(), 32),
+        (u32::from_be_bytes([0, l.tint[0], l.tint[1], l.tint[2]]), 24),
+        (l.sky as u32, 1),
+    ];
+    let all = parts.into_iter().chain(turn.map(|t| ((t + 1) as u32, 2)));
+    all.fold(0, |key, (v, bits)| key << bits | v as u128)
+}
+
+fn unpack(mut key: u128) -> (u8, i32, f32, [i8; 6], Look) {
+    let mut take = |bits: u32| {
+        let v = (key & ((1 << bits) - 1)) as u32;
+        key >>= bits;
+        v
+    };
+    let mut turn = [0; 6];
+    turn.iter_mut().rev().for_each(|t| *t = take(2) as i8 - 1);
+    let sky = take(1) == 1;
+    let [_, r, g, b] = take(24).to_be_bytes();
+    let rest = f32::from_bits(take(32));
+    let (plane, dir) = (take(4) as i32, take(3) as u8);
+    let (group, mat) = (take(20), take(20));
+    (dir, plane, rest, turn, Look { mat, group, tint: [r, g, b], sky })
+}
+
+/// Group numbers of one section, so that names are looked up once each.
+struct Groups {
+    by: Grouping,
+    chunk: String,
+    layers: [Option<u32>; 7],
+    blocks: FxHashMap<StateId, u32>,
+}
+
+impl Groups {
+    fn of(&mut self, out: &mut Part, sc: &Scene, id: StateId) -> u32 {
+        let layer = match self.by {
+            Grouping::Layers => sc.baked[id as usize].category,
+            Grouping::Blocks => {
+                return *self.blocks.entry(id).or_insert_with(|| out.group(sc.area.states[id as usize].short()));
+            }
+            _ => Category::Terrain,
+        };
+        *self.layers[layer as usize].get_or_insert_with(|| match self.by {
+            Grouping::Layers => out.group(layer.label()),
+            Grouping::Chunks => out.group(&self.chunk),
+            _ => out.group("World"),
+        })
+    }
+}
+
+fn mesh_section(sc: &Scene, desk: &mut Desk, [sx, sy, sz]: [i32; 3]) -> Part {
+    let mut out = Part::default();
+    let Some(blocks) = sc.area.section(sx, sy, sz) else {
+        return out;
+    };
+    let Some(there) = sc.sift(blocks, flag::BLOCK) else {
+        return out;
+    };
+    let base = [sx * 16, sy * 16, sz * 16];
+    let lo: [i32; 3] = std::array::from_fn(|i| base[i].max(sc.min[i]) - base[i]);
+    let hi: [i32; 3] = std::array::from_fn(|i| 15.min(sc.min[i] + sc.size[i] - 1 - base[i]));
+    let hi = [hi[0], hi[1].min(sc.top - base[1]), hi[2]];
+    let across = ((1u32 << (hi[0] + 1)) - (1 << lo[0])) as u16;
+    desk.near.mask(sc, base);
+
+    // The blocks with something to do, and those of them that can show faces.
+    let near = &desk.near;
+    let (mut todo, mut awake) = ([[0u16; 16]; 16], [[0u16; 16]; 16]);
+    let (mut any, mut any_awake) = (false, false);
+    for y in lo[1]..=hi[1] {
+        for z in lo[2]..=hi[2] {
+            let mut there = there.row(row_at(y, z));
+            if there != 0 && let Some(l) = &sc.loose {
+                there &= !l.from(base[0], base[1] + y, base[2] + z) as u16;
+            }
+            let r = (y as usize + 1) * SIDE + z as usize + 1;
+            there &= (near.selected[r] >> 1) as u16 & across;
+            out.blocks += there.count_ones() as u64;
+            if there == 0 {
+                continue;
+            }
+            // A neighbour hides a face if it is solid or cannot be seen itself.
+            let shut = |r: usize| (near.solid[r] | near.dark[r]) & !near.cut[r];
+            let still = |r: usize| near.dark[r];
+            let all = |f: &dyn Fn(usize) -> u32| {
+                let mid = f(r);
+                (f(r - SIDE) >> 1 & f(r + SIDE) >> 1 & f(r - 1) >> 1 & f(r + 1) >> 1 & mid & mid >> 2) as u16
+            };
+            let hidden = (near.solid[r] >> 1) as u16 & all(&shut);
+            let asleep = (near.dark[r] >> 1) as u16 & all(&still);
+            let (row, up) = (there & !hidden, there & !hidden & !asleep);
+            todo[y as usize][z as usize] = row;
+            awake[y as usize][z as usize] = up;
+            (any, any_awake) = (any | (row != 0), any_awake | (up != 0));
+        }
+    }
+    if !any {
+        return out;
+    }
+    if any_awake {
+        desk.near.fill(sc, base);
+    }
+    desk.clear();
+    let mut groups = Groups {
+        by: sc.opt.group,
+        chunk: format!("Chunk {sx} {sz}"),
+        layers: [None; 7],
+        blocks: Default::default(),
+    };
+    let no_water = sc.opt.skip_layers.iter().any(|l| l.eq_ignore_ascii_case("water"));
+    for (y, z) in (0..16).flat_map(|y| (0..16).map(move |z| (y, z))) {
+        let (mut row, up) = (todo[y as usize][z as usize], awake[y as usize][z as usize]);
+        while row != 0 {
+            let x = row.trailing_zeros() as i32;
+            row &= row - 1;
+            let id = blocks.at(row_at(y, z) | x as usize);
+            let b = sc.baked[id as usize];
+            if b.unsupported {
+                *out.unsupported.entry(id).or_default() += 1;
+            }
+            let group = groups.of(&mut out, sc, id);
+            if sc.flags[id as usize] & flag::EMPTY != 0 {
+                continue;
+            }
+            let water = b.fluid.map(|_| match sc.opt.group {
+                Grouping::Layers if b.category != Category::Lava => {
+                    *groups.layers[Category::Water as usize].get_or_insert_with(|| out.group("Water"))
+                }
+                Grouping::Blocks if b.category != Category::Lava => out.group("water"),
+                _ => group,
+            });
+            if up >> x & 1 == 0 {
+                continue;
+            }
+            let row = (y as usize + 1) * SIDE + z as usize + 1;
+            let at = Spot {
+                pos: [base[0] + x, base[1] + y, base[2] + z],
+                local: [x, y, z],
+                i: row * SIDE + x as usize + 1,
+                row,
+                bit: x + 1,
+            };
+            let before = out.faces.len();
+            let mut drawn = block_faces(sc, desk, &mut out, &at, id, group, base);
+            if let (Some(f), Some(g)) = (b.fluid, water)
+                && !(no_water && f.kind == FluidKind::Water)
+            {
+                drawn |= fluid_faces(sc, desk, &mut out, &at, id, g, base);
+            }
+            if b.emit >= 7 && (out.faces.len() > before || drawn || b.solid_cube) {
+                out.lights.push((at.pos, id));
+            }
+        }
+    }
+    if sc.opt.join || sc.opt.merge {
+        stack(&mut out.faces, &mut desk.stacks);
+    }
+    flush_flats(sc, desk, &mut out, base);
     out
 }
 
 /// Joins faces that stand right on top of each other and carry on each other's
 /// texture: the blocks of a kelp stalk, a wall of glass panes, a tall fence of bars.
-fn stack(faces: &mut Vec<Face>) {
+fn stack(faces: &mut Vec<Face>, runs: &mut Vec<(u64, i32, u32)>) {
+    /// Everything but the height that two such faces must agree on.
     type Key = (u32, u32, [u8; 3], bool, [[u32; 3]; 4], u8, bool);
-    let mut runs: FxHashMap<Key, Vec<(i32, u32)>> = FxHashMap::default();
-    for (i, f) in faces.iter().enumerate() {
+    let key = |f: &Face| -> Option<(Key, i32)> {
         let lo = f.p.iter().map(|c| c[1]).fold(f32::MAX, f32::min);
         if lo.fract() != 0.0 {
-            continue;
+            return None;
         }
         let top = |k: usize| f.p[k][1] == lo + 1.0;
         let mask = (0..4).fold(0u8, |m, k| m | (top(k) as u8) << k);
@@ -1440,94 +1784,86 @@ fn stack(faces: &mut Vec<Face>) {
                     && (v == 0.0 || v == 1.0)
                     && other.is_some_and(|j| f.uv[j][1] == 1.0 - v)
             });
-        if !fits {
-            continue;
-        }
-        let low = (0..4).find(|&k| !top(k)).unwrap();
-        let corners = f.p.map(|c| [c[0].to_bits(), c[2].to_bits(), 0]);
-        let corners = std::array::from_fn(|k| [corners[k][0], corners[k][1], f.uv[k][0].to_bits()]);
-        let key = (f.mat, f.group, f.tint, f.sky, corners, mask, f.uv[low][1] == 0.0);
-        runs.entry(key).or_default().push((lo as i32, i as u32));
-    }
-    let mut gone = vec![false; faces.len()];
-    for (key, mut list) in runs {
-        if list.len() < 2 {
-            continue;
-        }
-        list.sort_unstable();
-        let (mask, step) = (key.5, if key.6 { 1.0 } else { -1.0 });
-        let mut at = 0;
-        while at < list.len() {
-            let mut n = 1;
-            while at + n < list.len() && list[at + n].0 == list[at].0 + n as i32 {
-                n += 1;
-            }
-            if n > 1 {
-                let f = &mut faces[list[at].1 as usize];
-                for k in (0..4).filter(|k| mask >> k & 1 == 1) {
-                    f.p[k][1] += (n - 1) as f32;
-                    f.uv[k][1] += step * (n - 1) as f32;
-                }
-                list[at + 1..at + n].iter().for_each(|&(_, i)| gone[i as usize] = true);
-            }
-            at += n;
+        let low = (0..4).find(|&k| !top(k)).filter(|_| fits)?;
+        let corners = std::array::from_fn(|k| [f.p[k][0], f.p[k][2], f.uv[k][0]].map(f32::to_bits));
+        Some(((f.mat, f.group, f.tint, f.sky, corners, mask, f.uv[low][1] == 0.0), lo as i32))
+    };
+    runs.clear();
+    for (i, f) in faces.iter().enumerate() {
+        if let Some((k, lo)) = key(f) {
+            runs.push((FxBuildHasher.hash_one(k), lo, i as u32));
         }
     }
-    let mut i = 0;
+    runs.sort_unstable();
+    let mut gone: Vec<u32> = vec![];
+    let mut at = 0;
+    while at < runs.len() {
+        let (hash, lo, first) = runs[at];
+        let mut n = 1;
+        while runs.get(at + n).is_some_and(|r| (r.0, r.1) == (hash, lo + n as i32)) {
+            n += 1;
+        }
+        let run = &runs[at + 1..at + n];
+        at += n;
+        let Some((k, _)) = key(&faces[first as usize]).filter(|_| n > 1) else {
+            continue;
+        };
+        // Two different faces with one hash are not something anyone will see, but still.
+        if run.iter().any(|r| key(&faces[r.2 as usize]).is_none_or(|o| o.0 != k)) {
+            continue;
+        }
+        let (mask, step) = (k.5, if k.6 { 1.0 } else { -1.0 });
+        let f = &mut faces[first as usize];
+        for c in (0..4).filter(|c| mask >> c & 1 == 1) {
+            f.p[c][1] += (n - 1) as f32;
+            f.uv[c][1] += step * (n - 1) as f32;
+        }
+        gone.extend(run.iter().map(|r| r.2));
+    }
+    if gone.is_empty() {
+        return;
+    }
+    gone.sort_unstable();
+    let (mut i, mut next) = (0, gone.iter().peekable());
     faces.retain(|_| {
         i += 1;
-        !gone[i - 1]
+        next.next_if_eq(&&(i - 1)).is_none()
     });
 }
 
-fn surface_of(sc: &Scene, q: &Quad) -> Surface {
-    let t = sc.reg.assets.tex(q.tex);
-    if t.translucent || q.force_translucent && !t.opaque {
-        Surface::Translucent
-    } else if t.opaque {
-        Surface::Solid
-    } else {
-        Surface::Cutout
-    }
-}
-
-fn plant_of(b: &Baked, q: &Quad, surface: Surface) -> Plant {
-    let tint = q.overlay.map_or(q.tint, |o| o.1);
-    match tint {
-        Tint::Foliage | Tint::DryFoliage => Plant::Leaf,
-        Tint::Grass if surface == Surface::Solid => Plant::Grass,
-        Tint::Grass => Plant::Leaf,
-        Tint::Fixed([0x61, 0x99, 0x61]) => Plant::Evergreen,
-        Tint::Fixed([0x80, 0xa7, 0x55]) => Plant::Leaf,
-        _ if b.category == Category::Vegetation && surface == Surface::Cutout => Plant::Evergreen,
-        _ => Plant::No,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
+/// The faces of a block's model. Says whether any were left waiting to be joined.
 fn block_faces(
     sc: &Scene,
+    desk: &mut Desk,
     out: &mut Part,
-    pos: [i32; 3],
+    at: &Spot,
     id: StateId,
-    around: &[[i32; 3]; 6],
     group: u32,
     base: [i32; 3],
-    tints: &mut FxHashMap<(i32, i32, i32, Tint), [u8; 3]>,
-) {
+) -> bool {
     let b = sc.baked[id as usize];
-    let me_seen = sc.seen(pos);
-    let state = &sc.area.states[id as usize];
+    let flags = sc.flags[id as usize];
+    let pos = at.pos;
+    let join = (sc.opt.join || sc.opt.merge) && b.offset.is_none();
     let sky = sc.open_sky(pos);
+    let me_seen = !at.on(&desk.near.dark);
     let offset = b
         .offset
         .map_or([0.0; 3], |o| plant_offset(pos[0], pos[2], o));
-    let mut seed = position_seed(pos[0], pos[1], pos[2]);
-    if b.parts.len() > 1 {
-        seed = JavaRandom::new(seed).next_long();
-    }
     // With `merge` the material turns the texture, and every face starts out the same.
-    let turns = sc.turns.get(id as usize).copied().flatten();
+    let turns = b.turns.filter(|_| sc.opt.merge);
+    let mut seed = 0;
+    if b.varies && turns.is_none() {
+        seed = position_seed(pos[0], pos[1], pos[2]);
+        if b.parts.len() > 1 {
+            seed = JavaRandom::new(seed).next_long();
+        }
+    }
+    let swap = match sc.swap.is_empty() {
+        true => None,
+        false => sc.swap.get(&pos),
+    };
+    let mut joined = false;
     for part in &b.parts {
         let quads = if turns.is_some() {
             &part.choices[0].1
@@ -1537,23 +1873,25 @@ fn block_faces(
         for q in quads.iter() {
             let d = q.dir as usize;
             if q.boundary {
+                let near = &desk.near;
                 let mut other_seen = true;
-                if let Beyond::Block(n) = sc.beyond(around[d]) {
-                    let nb = sc.baked[n as usize];
+                if !at.beside(&near.cut, d) {
+                    let n = near.ids[at.index(d)];
                     if n != AIR {
-                        if hidden_by(q, nb) {
+                        let nb = sc.baked[n as usize];
+                        if nb.solid_cube || hidden_by(q, nb) {
                             continue;
                         }
                         if b.offset.is_none() && covered_by(&q.mask, &nb.cover[opposite(d)]) {
                             // Two see-through faces touching: keep at most one of them.
-                            let same = sc.area.states[n as usize].name == state.name;
-                            let leaves = state.name.ends_with("leaves") && sc.opt.dense_leaves;
+                            let same = n == id || sc.area.states[n as usize].name == sc.area.states[id as usize].name;
+                            let leaves = flags & flag::LEAVES != 0 && sc.opt.dense_leaves;
                             if same && !leaves || d % 2 == 0 {
                                 continue;
                             }
                         }
                     }
-                    other_seen = sc.seen(around[d]);
+                    other_seen = !at.beside(&near.dark, d);
                 }
                 if !other_seen && (b.solid_cube || !me_seen) {
                     continue;
@@ -1561,26 +1899,37 @@ fn block_faces(
             } else if !me_seen {
                 continue;
             }
-            let surface = surface_of(sc, q);
-            let painted = sc.swap.get(&pos).filter(|s| s.0 == q.tex).map(|s| s.1);
-            let mat = out.mat(Material {
-                tex: painted.unwrap_or(q.tex),
-                overlay: q.overlay.map(|o| o.0),
-                emit: q.emit,
-                surface,
-                plant: plant_of(b, q, surface),
-                turns: match (turns, painted) {
-                    (Some(t), None) => t[d],
-                    _ => Turns::No,
-                },
-            });
+            let painted = swap.filter(|s| s.0 == q.tex).map(|s| s.1);
+            let address = std::ptr::from_ref(q) as usize;
+            let memo = desk.mats[address / size_of::<Quad>() % 64];
+            let mat = if memo.0 == address && painted.is_none() {
+                memo.1
+            } else {
+                let mat = out.mat(Material {
+                    tex: painted.unwrap_or(q.tex),
+                    overlay: q.overlay.map(|o| o.0),
+                    emit: q.emit,
+                    surface: q.surface,
+                    plant: q.plant,
+                    turns: match (turns, painted) {
+                        (Some(t), None) => t[d],
+                        _ => Turns::No,
+                    },
+                });
+                if painted.is_none() {
+                    desk.mats[address / size_of::<Quad>() % 64] = (address, mat);
+                }
+                mat
+            };
             // With an overlay, the tint belongs to the overlay alone.
             let tint = match painted {
                 Some(_) => [255; 3],
-                None => sc.tint(q.overlay.map_or(q.tint, |o| o.1), pos, tints),
+                None => desk.tint(sc, base, at, q.overlay.map_or(q.tint, |o| o.1)),
             };
-            if (sc.opt.join || sc.opt.merge) && q.full && q.boundary && b.offset.is_none() {
-                add_merge(out, q, pos, base, (mat, group, tint, sky));
+            if join && q.full && q.boundary {
+                let axis = [1, 2, 0][d / 2];
+                desk.add_flat(q.dir, at.local, q.p[0][axis], q.turn, Look { mat, group, tint, sky });
+                joined = true;
                 continue;
             }
             let p = q
@@ -1596,139 +1945,15 @@ fn block_faces(
             });
         }
     }
+    joined
 }
 
-fn add_merge(
-    out: &mut Part,
-    q: &Quad,
-    pos: [i32; 3],
-    base: [i32; 3],
-    (mat, group, tint, sky): (u32, u32, [u8; 3], bool),
-) {
-    let axis = [1, 2, 0][q.dir as usize / 2];
-    let turn = turn_of(q);
-    let local: [i32; 3] = std::array::from_fn(|i| pos[i] - base[i]);
-    add_flat(out, q.dir, local, q.p[0][axis], turn, (mat, group, tint, sky));
-}
-
-/// How a whole block face wears its texture: the texture corner at the face's
-/// origin, then the steps along its two axes.
-fn turn_of(q: &Quad) -> [i8; 6] {
-    let (a, b) = face_axes([1, 2, 0][q.dir as usize / 2]);
-    let at = |x: f32, y: f32| {
-        let i = (0..4)
-            .find(|&i| (q.p[i][a] - x).abs() < 0.01 && (q.p[i][b] - y).abs() < 0.01)
-            .unwrap();
-        q.uv[i]
-    };
-    let (o, u, v) = (at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0));
-    let r = |t: f32| t.round() as i8;
-    [
-        r(o[0]),
-        r(o[1]),
-        r(u[0] - o[0]),
-        r(u[1] - o[1]),
-        r(v[0] - o[0]),
-        r(v[1] - o[1]),
-    ]
-}
-
-/// For a plain cube whose model choices only turn or mirror its textures: the
-/// kind of turn on each face. Nothing for any other block.
-fn turns_of(b: &Baked) -> Option<[Turns; 6]> {
-    if !b.solid_cube || b.parts.len() != 1 {
-        return None;
-    }
-    let choices = &b.parts[0].choices;
-    let mut out = [Turns::No; 6];
-    if choices.len() < 2 {
-        return None;
-    }
-    for (d, turns) in out.iter_mut().enumerate() {
-        let mut first: Option<&Quad> = None;
-        let mut ways: Vec<[i8; 4]> = vec![];
-        for (_, quads) in choices {
-            if quads.len() != 6 {
-                return None;
-            }
-            let q = quads.iter().find(|q| q.dir as usize == d)?;
-            if !q.full || !q.boundary {
-                return None;
-            }
-            let f = *first.get_or_insert(q);
-            if (q.tex, q.tint, q.overlay, q.emit) != (f.tex, f.tint, f.overlay, f.emit) {
-                return None;
-            }
-            // This choice's texture as a turn of the first one's.
-            let (m, n) = (turn_of(q), turn_of(f));
-            let cell = |r: usize, c: usize| m[2 + r] * n[2 + c] + m[4 + r] * n[4 + c];
-            let way = [cell(0, 0), cell(0, 1), cell(1, 0), cell(1, 1)];
-            if !ways.contains(&way) {
-                ways.push(way);
-            }
-        }
-        ways.sort_unstable();
-        const SAME: [i8; 4] = [1, 0, 0, 1];
-        const HALF: [i8; 4] = [-1, 0, 0, -1];
-        const FLIP_U: [i8; 4] = [-1, 0, 0, 1];
-        const FLIP_V: [i8; 4] = [1, 0, 0, -1];
-        const LEFT: [i8; 4] = [0, -1, 1, 0];
-        const RIGHT: [i8; 4] = [0, 1, -1, 0];
-        let is = |set: &[[i8; 4]]| {
-            let mut set = set.to_vec();
-            set.sort_unstable();
-            set == ways
-        };
-        *turns = if is(&[SAME]) {
-            Turns::No
-        } else if is(&[SAME, LEFT, HALF, RIGHT]) {
-            Turns::Quarter
-        } else if is(&[SAME, FLIP_U, FLIP_V, HALF]) {
-            Turns::Flips
-        } else if is(&[SAME, FLIP_U]) {
-            Turns::MirrorU
-        } else if is(&[SAME, FLIP_V]) {
-            Turns::MirrorV
-        } else if is(&[SAME, HALF]) {
-            Turns::Half
-        } else if ways.len() == 8 {
-            Turns::Any
-        } else {
-            return None;
-        };
-    }
-    Some(out)
-}
-
-/// Marks one whole block face at `local` in its section, `rest` along the face's axis.
-fn add_flat(
-    out: &mut Part,
-    dir: u8,
-    local: [i32; 3],
-    rest: f32,
-    turn: [i8; 6],
-    (mat, group, tint, sky): (u32, u32, [u8; 3], bool),
-) {
-    let axis = [1, 2, 0][dir as usize / 2];
-    let (a, b) = face_axes(axis);
-    let key = MergeKey {
-        dir,
-        plane: (local[axis], rest.to_bits()),
-        mat,
-        group,
-        tint,
-        sky,
-        turn,
-    };
-    out.merge.entry(key).or_insert([0; 16])[local[b] as usize] |= 1 << local[a];
-    out.waiting += 1;
-}
-
-fn flush_merged(sc: &Scene, out: &mut Part, base: [i32; 3]) {
-    let mut all: Vec<(MergeKey, Mask)> = std::mem::take(&mut out.merge).into_iter().collect();
-    all.sort_unstable_by_key(|(k, _)| (k.mat, k.group, k.dir, k.plane, k.tint, k.sky, k.turn));
-    for (k, mut rows) in all {
-        let axis = [1, 2, 0][k.dir as usize / 2];
+/// Joins the whole faces that lie next to each other and look the same.
+fn flush_flats(sc: &Scene, desk: &mut Desk, out: &mut Part, base: [i32; 3]) {
+    desk.flats.sort_unstable_by_key(|f| f.0);
+    for &(key, mut rows) in &desk.flats {
+        let (dir, plane, rest, turn, look) = unpack(key);
+        let axis = [1, 2, 0][dir as usize / 2];
         let (a, b) = face_axes(axis);
         for r in 0..16 {
             while rows[r] != 0 {
@@ -1744,50 +1969,75 @@ fn flush_merged(sc: &Scene, out: &mut Part, base: [i32; 3]) {
                     // The same sums as for a single face, so both land on the same spot.
                     let from = |i: usize, n: i32| (n + base[i] - sc.min[i]) as f32;
                     let mut p = [0.0; 3];
-                    p[axis] = f32::from_bits(k.plane.1) + from(axis, k.plane.0);
+                    p[axis] = rest + from(axis, plane);
                     p[a] = from(a, (a0 + i * w) as i32);
                     p[b] = from(b, r as i32 + (j * h as u32) as i32);
                     let (s, t) = ((i * w) as f32, (j * h as u32) as f32);
                     let uv = [0, 1].map(|c| {
-                        k.turn[c] as f32 + s * k.turn[2 + c] as f32 + t * k.turn[4 + c] as f32
+                        turn[c] as f32 + s * turn[2 + c] as f32 + t * turn[4 + c] as f32
                     });
                     (p, uv)
                 };
                 let mut c = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
-                let n = crate::model::normal(&c.map(|c| c.0));
-                if crate::model::dot(n, DIRS[k.dir as usize].map(|v| v as f32)) < 0.0 {
+                if faces_away(dir) {
                     c.reverse();
                 }
                 out.faces.push(Face {
                     p: c.map(|c| c.0),
                     uv: c.map(|c| c.1),
-                    tint: k.tint,
-                    sky: k.sky,
-                    mat: k.mat,
-                    group: k.group,
+                    tint: look.tint,
+                    sky: look.sky,
+                    mat: look.mat,
+                    group: look.group,
                 });
             }
         }
     }
 }
 
+/// Whether going from the first in-plane axis to the second turns the wrong
+/// way round for a face towards `dir`.
+fn faces_away(dir: u8) -> bool {
+    matches!(dir, 1 | 2 | 5)
+}
+
+/// The surfaces of the water or lava in a block. Says whether any were left
+/// waiting to be joined.
 fn fluid_faces(
     sc: &Scene,
+    desk: &mut Desk,
     out: &mut Part,
-    pos: [i32; 3],
+    spot: &Spot,
     id: StateId,
     group: u32,
     base: [i32; 3],
-    tints: &mut FxHashMap<(i32, i32, i32, Tint), [u8; 3]>,
-) {
-    if !sc.seen(pos) {
-        return;
+) -> bool {
+    if spot.on(&desk.near.dark) {
+        return false;
     }
+    let pos = spot.pos;
     let me = sc.baked[id as usize].fluid.unwrap();
+    let near = &desk.near;
     let at = |dx: i32, dy: i32, dz: i32| {
-        sc.baked[sc.area.get(pos[0] + dx, pos[1] + dy, pos[2] + dz) as usize]
+        let step = dy * ROWS as i32 + dz * SIDE as i32 + dx;
+        sc.baked[near.raw[spot.i.wrapping_add_signed(step as isize)] as usize]
     };
     let same = |b: &Baked| b.fluid.is_some_and(|f| f.kind == me.kind);
+    // Whether a face towards `d` can be seen at all.
+    let shows = |d: usize| {
+        if spot.beside(&near.cut, d) {
+            return true;
+        }
+        let b = sc.baked[near.ids[spot.index(d)] as usize];
+        !same(b) && b.occlude[opposite(d)] != [0xffff; 16] && !spot.beside(&near.dark, d)
+            // Glass against water shows the glass only.
+            && !(d != 1 && b.cover[opposite(d)] == [0xffff; 16])
+    };
+    let surface_shows = !same(at(0, 1, 0)) || spot.beside(&near.cut, 1);
+    let sides = std::array::from_fn::<bool, 6, _>(|d| d != 1 && shows(d));
+    if !surface_shows && !sides.contains(&true) {
+        return false;
+    }
     // Height of the surface in a neighbouring column; negative for solid ground.
     let height = |dx: i32, dz: i32| {
         let b = at(dx, 0, dz);
@@ -1836,75 +2086,8 @@ fn fluid_faces(
     };
     let water = me.kind == FluidKind::Water;
     let (nw, sw, se, ne) = (corner(-1, -1), corner(-1, 1), corner(1, 1), corner(1, -1));
-    let tint = if water {
-        sc.tint(Tint::Water, pos, tints)
-    } else {
-        [255; 3]
-    };
-    let surface = if water {
-        Surface::Water
-    } else {
-        Surface::Solid
-    };
-    let emit = if water { 0 } else { 15 };
-    let sky = sc.open_sky(pos);
-    let local: [i32; 3] = std::array::from_fn(|i| pos[i] - base[i]);
-    let join = sc.opt.join || sc.opt.merge;
-    let mut push = |p: [V3; 4], uv: [[f32; 2]; 4], flowing: bool| {
-        let mat = out.mat(Material {
-            tex: sc.reg.fluid_texture(me.kind, flowing),
-            overlay: None,
-            emit,
-            surface,
-            plant: Plant::No,
-            turns: Turns::No,
-        });
-        // Still, level surfaces and undersides join like block faces do.
-        let level = p[0][1] == p[1][1] && p[0][1] == p[2][1] && p[0][1] == p[3][1];
-        if join && !flowing && level {
-            let (dir, turn) = if p[0][2] == 0.0 {
-                (1, [0, 0, 1, 0, 0, 1])
-            } else {
-                (0, [0, 1, 1, 0, 0, -1])
-            };
-            add_flat(out, dir, local, p[0][1], turn, (mat, group, tint, sky));
-            return;
-        }
-        let p = p.map(|c| std::array::from_fn(|i| c[i] + (pos[i] - sc.min[i]) as f32));
-        out.faces.push(Face {
-            p,
-            uv,
-            tint,
-            sky,
-            mat,
-            group,
-        });
-    };
-    // Whether a face towards `d` can be seen at all.
-    let shows = |d: usize| {
-        let n = [
-            pos[0] + DIRS[d][0],
-            pos[1] + DIRS[d][1],
-            pos[2] + DIRS[d][2],
-        ];
-        match sc.beyond(n) {
-            Beyond::Cut => true,
-            Beyond::Block(s) => {
-                let b = sc.baked[s as usize];
-                !same(b) && b.occlude[opposite(d)] != [0xffff; 16] && sc.seen(n)
-                    // Glass against water shows the glass only.
-                    && !(d != 1 && b.cover[opposite(d)] == [0xffff; 16])
-            }
-        }
-    };
-    if !same(at(0, 1, 0)) || matches!(sc.beyond([pos[0], pos[1] + 1, pos[2]]), Beyond::Cut) {
-        let p = [
-            [0.0, nw, 0.0],
-            [0.0, sw, 1.0],
-            [1.0, se, 1.0],
-            [1.0, ne, 0.0],
-        ];
-        let mut flow = [0.0f32; 2];
+    let mut flow = [0.0f32; 2];
+    if surface_shows {
         for d in 2..6 {
             let (dx, dz) = (DIRS[d][0], DIRS[d][2]);
             let n = at(dx, 0, dz);
@@ -1920,6 +2103,59 @@ fn fluid_faces(
             flow[0] += dx as f32 * drop;
             flow[1] += dz as f32 * drop;
         }
+    }
+    let tint = if water {
+        desk.tint(sc, base, spot, Tint::Water)
+    } else {
+        [255; 3]
+    };
+    let surface = if water {
+        Surface::Water
+    } else {
+        Surface::Solid
+    };
+    let emit = if water { 0 } else { 15 };
+    let sky = sc.open_sky(pos);
+    let join = sc.opt.join || sc.opt.merge;
+    let mut joined = false;
+    let mut push = |p: [V3; 4], uv: [[f32; 2]; 4], flowing: bool| {
+        let mat = out.mat(Material {
+            tex: sc.fluids[me.kind as usize * 2 + flowing as usize],
+            overlay: None,
+            emit,
+            surface,
+            plant: Plant::No,
+            turns: Turns::No,
+        });
+        // Still, level surfaces and undersides join like block faces do.
+        let level = p[0][1] == p[1][1] && p[0][1] == p[2][1] && p[0][1] == p[3][1];
+        if join && !flowing && level {
+            let (dir, turn) = if p[0][2] == 0.0 {
+                (1, [0, 0, 1, 0, 0, 1])
+            } else {
+                (0, [0, 1, 1, 0, 0, -1])
+            };
+            desk.add_flat(dir, spot.local, p[0][1], turn, Look { mat, group, tint, sky });
+            joined = true;
+            return;
+        }
+        let p = p.map(|c| std::array::from_fn(|i| c[i] + (pos[i] - sc.min[i]) as f32));
+        out.faces.push(Face {
+            p,
+            uv,
+            tint,
+            sky,
+            mat,
+            group,
+        });
+    };
+    if surface_shows {
+        let p = [
+            [0.0, nw, 0.0],
+            [0.0, sw, 1.0],
+            [1.0, se, 1.0],
+            [1.0, ne, 0.0],
+        ];
         if flow[0].abs() + flow[1].abs() < 1e-4 {
             push(p, [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], false);
         } else {
@@ -1934,20 +2170,20 @@ fn fluid_faces(
             push(p, uv.map(|t| t.map(|v| v + 0.5)), true);
         }
     }
-    if shows(0) {
+    if sides[0] {
         let y = 0.001;
         let p = [[0.0, y, 1.0], [0.0, y, 0.0], [1.0, y, 0.0], [1.0, y, 1.0]];
         push(p, [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], false);
     }
     // Sides: top-left, bottom-left, bottom-right, top-right seen from outside.
-    let sides = [
+    let edges = [
         (2, [1.0, 0.0], ne, [0.0, 0.0], nw),
         (3, [0.0, 1.0], sw, [1.0, 1.0], se),
         (4, [0.0, 0.0], nw, [0.0, 1.0], sw),
         (5, [1.0, 1.0], se, [1.0, 0.0], ne),
     ];
-    for (d, l, hl, r, hr) in sides {
-        if !shows(d) {
+    for (d, l, hl, r, hr) in edges {
+        if !sides[d] {
             continue;
         }
         // A hair inside the block, clear of whatever stands next to it.
@@ -1961,6 +2197,7 @@ fn fluid_faces(
         ];
         push([at(l, hl), at(l, 0.001), at(r, 0.001), at(r, hr)], uv, true);
     }
+    joined
 }
 
 /// One lamp per cluster of nearby light blocks of the same kind.
@@ -2004,13 +2241,13 @@ fn cluster_lights(sc: &Scene, blocks: Vec<([i32; 3], StateId)>) -> Vec<Light> {
 /// Average colour of the bright texels of a light-giving block.
 fn glow_color(sc: &Scene, s: StateId) -> [f32; 3] {
     let b = sc.baked[s as usize];
-    let mut tex: FxHashSet<TexId> = b
-        .parts
-        .iter()
-        .flat_map(|p| p.choices[0].1.iter().map(|q| q.tex))
-        .collect();
-    if b.category == Category::Lava {
-        tex.insert(sc.reg.fluid_texture(FluidKind::Lava, false));
+    // Always in the same order, so that the sum comes out the same every time.
+    let mut tex: Vec<TexId> = vec![];
+    let quads = b.parts.iter().flat_map(|p| p.choices[0].1.iter().map(|q| q.tex));
+    for t in quads.chain((b.category == Category::Lava).then_some(sc.fluids[2])) {
+        if !tex.contains(&t) {
+            tex.push(t);
+        }
     }
     let (mut sum, mut w) = ([0.0f32; 3], 1e-6f32);
     for t in tex {
@@ -2070,9 +2307,37 @@ mod tests {
     }
 
     #[test]
+    fn whole_faces_keep_all_they_have_in_common() {
+        let look = Look { mat: 70_000, group: 3, tint: [1, 200, 30], sky: true };
+        let key = |dir, plane, rest, turn| pack(dir, plane, rest, turn, look);
+        let k = key(5, 15, 0.8888889, [1, 0, -1, 0, 0, 1]);
+        assert_eq!(unpack(k), (5, 15, 0.8888889, [1, 0, -1, 0, 0, 1], look));
+        // In the order the faces are written in.
+        assert!(k > key(4, 15, 1.0, [1; 6]) && k > key(5, 14, 1.0, [1; 6]));
+        assert!(k < pack(0, 0, 0.0, [-1; 6], Look { mat: 70_001, group: 0, tint: [0; 3], sky: false }));
+    }
+
+    #[test]
+    fn joined_faces_point_outwards() {
+        for (dir, d) in DIRS.iter().enumerate() {
+            let axis = [1, 2, 0][dir / 2];
+            let (a, b) = face_axes(axis);
+            let mut c = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[s, t]| {
+                let mut p = [0.0; 3];
+                (p[a], p[b]) = (s, t);
+                p
+            });
+            if faces_away(dir as u8) {
+                c.reverse();
+            }
+            assert!(crate::model::dot(crate::model::normal(&c), d.map(|v| v as f32)) > 0.0);
+        }
+    }
+
+    #[test]
     fn stacked_faces_become_one() {
         let mut faces = vec![stalk(3.0, 0), stalk(5.0, 0), stalk(4.0, 0), stalk(8.0, 0), stalk(6.0, 1)];
-        stack(&mut faces);
+        stack(&mut faces, &mut vec![]);
         assert_eq!(faces.len(), 3);
         let tall = &faces[0];
         // Three blocks high, with the texture repeated three times up its length.
@@ -2089,7 +2354,7 @@ mod tests {
         let mut lean = stalk(1.0, 0);
         lean.p[2][0] = 0.9;
         let mut faces = vec![stalk(0.0, 0), lean];
-        stack(&mut faces);
+        stack(&mut faces, &mut vec![]);
         assert_eq!(faces.len(), 2);
     }
 

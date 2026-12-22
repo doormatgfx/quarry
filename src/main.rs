@@ -9,6 +9,7 @@ mod chunk;
 mod creatures;
 mod entity_models;
 mod export;
+mod grid;
 mod mesh;
 mod model;
 mod nbt;
@@ -19,6 +20,7 @@ mod skins;
 mod store;
 mod surface;
 mod things;
+mod weld;
 mod world;
 
 use anyhow::{Result, anyhow, bail};

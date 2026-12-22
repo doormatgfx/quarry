@@ -21,17 +21,21 @@ struct Loaded {
 pub struct Regions(Vec<((i32, i32), Option<Arc<RegionFile>>)>);
 
 impl Regions {
-    fn open(&mut self, dir: &Store, rx: i32, rz: i32) -> Result<Option<Arc<RegionFile>>> {
-        if let Some(i) = self.0.iter().position(|(k, _)| *k == (rx, rz)) {
-            let hit = self.0.remove(i);
-            self.0.push(hit);
-        } else {
-            if self.0.len() >= 16 {
-                self.0.remove(0);
-            }
-            self.0.push(((rx, rz), RegionFile::open(dir, rx, rz)?.map(Arc::new)));
-        }
-        Ok(self.0.last().unwrap().1.clone())
+    /// The files of a few regions, in the order they are asked for.
+    fn open(&mut self, dir: &Store, wanted: &[(i32, i32)]) -> Result<Vec<Option<Arc<RegionFile>>>> {
+        let new: Vec<_> = wanted.iter().filter(|w| !self.0.iter().any(|(k, _)| k == *w)).collect();
+        let read = |&&(rx, rz): &&(i32, i32)| Ok(((rx, rz), RegionFile::open(dir, rx, rz)?.map(Arc::new)));
+        let new: Vec<_> = new.par_iter().map(read).collect::<Result<_>>()?;
+        let files = |k: &(i32, i32)| {
+            self.0.iter().chain(&new).find(|r| r.0 == *k).and_then(|r| r.1.clone())
+        };
+        let found = wanted.iter().map(files).collect();
+        // The ones used last stay.
+        self.0.sort_by_key(|(k, _)| wanted.contains(k));
+        self.0.extend(new);
+        let n = self.0.len();
+        self.0.drain(..n.saturating_sub(16));
+        Ok(found)
     }
 }
 
@@ -42,7 +46,7 @@ pub struct Area {
     nz: i32,
     chunks: Vec<Option<Loaded>>,
     /// Every state known once loading finished; index with a `StateId`.
-    pub states: Vec<Arc<State>>,
+    pub states: Arc<Vec<Arc<State>>>,
     pub data_version: i32,
     /// Filled when loading was asked to read them.
     pub things: Vec<Thing>,
@@ -88,42 +92,45 @@ impl Area {
         // Since 1.17 entities live in region files of their own, next to the blocks.
         let apart = dir.parent().map(|p| p.join("entities")).filter(|_| want_things);
         let done = std::sync::atomic::AtomicUsize::new(0);
-        // One region at a time keeps memory bounded; its chunks load in parallel.
-        for (rx, rz) in regions {
-            let Some(file) = cache.open(dir, rx, rz)? else {
-                continue;
+        // A few regions at a time keep memory bounded; all their chunks load in parallel.
+        for batch in regions.chunks(9) {
+            let files = cache.open(dir, batch)?;
+            let more = |&(rx, rz): &(i32, i32)| RegionFile::open(apart.as_ref()?, rx, rz).ok()?;
+            let entities: Vec<Option<RegionFile>> = batch.par_iter().map(more).collect();
+            let own = |i: usize| {
+                let (rx, rz) = batch[i];
+                (cz0.max(rz * 32)..=cz1.min(rz * 32 + 31))
+                    .flat_map(move |z| (cx0.max(rx * 32)..=cx1.min(rx * 32 + 31)).map(move |x| (i, x, z)))
             };
-            let list: Vec<(i32, i32)> = (cz0.max(rz * 32)..=cz1.min(rz * 32 + 31))
-                .flat_map(|z| (cx0.max(rx * 32)..=cx1.min(rx * 32 + 31)).map(move |x| (x, z)))
-                .collect();
-            let got: Vec<_> = list
+            let list: Vec<_> = (0..batch.len()).filter(|&i| files[i].is_some()).flat_map(own).collect();
+            let mut got = list
                 .par_iter()
-                .map(|&(cx, cz)| {
-                    let r = load_chunk(reg, &file, cx, cz, y0, want_things);
+                .map(|&(i, cx, cz)| {
+                    let r = load_chunk(reg, files[i].as_ref().unwrap(), cx, cz, y0, want_things);
                     let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if n % 64 == 0 {
                         progress(n as f32 / (nx * nz) as f32);
                     }
-                    (cx, cz, r)
+                    r
                 })
-                .collect();
-            for (cx, cz, r) in got {
-                let mut r = r?;
-                if let Some(l) = &mut r {
-                    found.append(&mut l.chunk.things);
-                    block_things.append(&mut l.chunk.block_things);
+                .collect::<Vec<_>>()
+                .into_iter();
+            for part in list.chunk_by(|a, b| a.0 == b.0) {
+                for (&(_, cx, cz), r) in part.iter().zip(&mut got) {
+                    let mut r = r?;
+                    if let Some(l) = &mut r {
+                        found.append(&mut l.chunk.things);
+                        block_things.append(&mut l.chunk.block_things);
+                    }
+                    chunks[((cz - cz0) * nx + cx - cx0) as usize] = r;
                 }
-                chunks[((cz - cz0) * nx + cx - cx0) as usize] = r;
-            }
-            if let Some(Ok(Some(file))) = apart.as_ref().map(|a| RegionFile::open(a, rx, rz)) {
-                let more: Vec<Vec<Thing>> = list
-                    .par_iter()
-                    .filter_map(|&(cx, cz)| {
-                        let raw = file.chunk((cx & 31) as usize, (cz & 31) as usize).ok()??;
-                        Some(things::read_entity_chunk(&raw))
-                    })
-                    .collect();
-                found.extend(more.into_iter().flatten());
+                if let Some(file) = &entities[part[0].0] {
+                    let read = |&(_, cx, cz): &(usize, i32, i32)| {
+                        file.with_chunk((cx & 31) as usize, (cz & 31) as usize, things::read_entity_chunk).ok()?
+                    };
+                    let more: Vec<Vec<Thing>> = part.par_iter().filter_map(read).collect();
+                    found.extend(more.into_iter().flatten());
+                }
             }
         }
         let data_version = chunks
@@ -159,24 +166,15 @@ impl Area {
         if i < 0 {
             return AIR;
         }
-        match c.blocks.get(i as usize) {
-            None => AIR,
-            Some(Blocks::Uniform(s)) => *s,
-            Some(Blocks::Dense(d)) => d[((y & 15) << 8 | (z & 15) << 4 | x & 15) as usize],
-        }
+        let at = ((y & 15) << 8 | (z & 15) << 4 | x & 15) as usize;
+        c.blocks.get(i as usize).map_or(AIR, |b| b.at(at))
     }
 
-    /// The single state filling a whole section, if there is one.
-    pub fn uniform(&self, sx: i32, sy: i32, sz: i32) -> Option<StateId> {
-        let Some(c) = self.at(sx * 16, sz * 16) else {
-            return Some(AIR);
-        };
-        match c.blocks.get((sy - c.min_sy).max(0) as usize) {
-            _ if sy < c.min_sy => Some(AIR),
-            None => Some(AIR),
-            Some(Blocks::Uniform(s)) => Some(*s),
-            Some(Blocks::Dense(_)) => None,
-        }
+    /// The blocks of a whole section. `None` where there is only air.
+    pub fn section(&self, sx: i32, sy: i32, sz: i32) -> Option<&Blocks> {
+        let c = self.at(sx * 16, sz * 16)?;
+        let blocks = c.blocks.get(usize::try_from(sy - c.min_sy).ok()?)?;
+        (!matches!(blocks, Blocks::Uniform(AIR))).then_some(blocks)
     }
 
     pub fn biome(&self, x: i32, y: i32, z: i32) -> Option<u16> {
@@ -192,6 +190,12 @@ impl Area {
         self.at(x, z).map_or(i32::MIN / 2, |c| {
             (c.min_sy + c.blocks.len() as i32) * 16 - 1
         })
+    }
+
+    /// Height of the highest section that holds anything, up to its last block.
+    pub fn ceiling(&self) -> i32 {
+        let top = |c: &Loaded| (c.min_sy + c.blocks.len() as i32) * 16 - 1;
+        self.chunks.iter().flatten().map(top).max().unwrap_or(i32::MIN / 2)
     }
 
     /// Chunks that should exist inside a block rectangle but do not.
@@ -221,10 +225,11 @@ fn load_chunk(
     things: bool,
 ) -> Result<Option<Loaded>> {
     // A single damaged chunk should leave a hole, not stop the export.
-    let Ok(Some(raw)) = file.chunk((cx & 31) as usize, (cz & 31) as usize) else {
+    let read = |raw: &[u8]| Chunk::parse_with(reg, raw, things);
+    let Ok(Some(chunk)) = file.with_chunk((cx & 31) as usize, (cz & 31) as usize, read) else {
         return Ok(None);
     };
-    let Some(chunk) = Chunk::parse_with(reg, &raw, things)? else {
+    let Some(mut chunk) = chunk? else {
         return Ok(None);
     };
     let Some(first) = chunk.sections.first() else {
@@ -242,6 +247,7 @@ fn load_chunk(
                 .map_or(Blocks::Uniform(AIR), |s| s.unpack())
         })
         .collect();
+    chunk.sections.iter_mut().for_each(|s| s.drop_blocks());
     Ok(Some(Loaded {
         min_sy,
         blocks,

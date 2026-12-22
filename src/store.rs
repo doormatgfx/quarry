@@ -221,9 +221,13 @@ pub struct Archive {
     dirs: BTreeMap<String, FxHashMap<String, Entry>>,
     /// Regions unpacked last, so that looking around one area stays quick.
     recent: Mutex<VecDeque<(u64, Arc<Vec<u8>>)>>,
+    /// Memory of regions that are done with, for the next ones. Asking the system
+    /// for so much every time is slow, and leaves the program with far more than it uses.
+    spare: Mutex<Vec<Vec<u8>>>,
 }
 
 const RECENT_BYTES: usize = 192 << 20;
+const SPARE_BYTES: usize = 64 << 20;
 /// No region file comes near this; a claim of more means a broken or hostile zip.
 const LARGEST: u64 = 1 << 30;
 
@@ -299,6 +303,7 @@ impl Archive {
             file: Mutex::new(f),
             dirs: Self::parse(&list)?,
             recent: Default::default(),
+            spare: Default::default(),
         })
     }
 
@@ -372,7 +377,23 @@ impl Archive {
         if e.len > LARGEST || e.packed > LARGEST {
             bail!("the file is implausibly large");
         }
-        let mut raw = vec![0; e.packed as usize];
+        let memory = |len: usize| {
+            let mut spare = self.spare.lock();
+            // Not one that is far too large: most of it would lie idle.
+            let fits = |i: &usize| (len..=len * 2 + (1 << 20)).contains(&spare[*i].capacity());
+            let best = (0..spare.len()).filter(fits).min_by_key(|&i| spare[i].capacity());
+            best.map_or_else(|| Vec::with_capacity(len), |i| spare.remove(i))
+        };
+        let recycle = |v: Vec<u8>| {
+            let mut spare = self.spare.lock();
+            spare.push(v);
+            // The ones that were of no use for longest go.
+            while spare.iter().map(Vec::capacity).sum::<usize>() > SPARE_BYTES {
+                spare.remove(0);
+            }
+        };
+        let mut raw = memory(e.packed as usize);
+        raw.resize(e.packed as usize, 0);
         {
             let mut f = self.file.lock();
             let mut head = [0; 30];
@@ -385,10 +406,11 @@ impl Archive {
             f.read_exact(&mut raw)?;
         }
         let data = if e.deflated {
-            let mut out = Vec::with_capacity(e.len as usize);
-            flate2::read::DeflateDecoder::new(&raw[..])
-                .take(e.len + 1)
-                .read_to_end(&mut out)?;
+            // The length is known, so it all goes to its place in a single step.
+            let mut out = memory(e.len as usize + 1);
+            out.clear();
+            flate2::Decompress::new(false).decompress_vec(&raw, &mut out, flate2::FlushDecompress::Finish)?;
+            recycle(raw);
             out
         } else {
             raw
@@ -399,9 +421,11 @@ impl Archive {
         let data = Arc::new(data);
         let mut r = self.recent.lock();
         r.push_back((e.at, data.clone()));
-        let mut sum: usize = r.iter().map(|d| d.1.len()).sum();
+        let mut sum: usize = r.iter().map(|d| d.1.capacity()).sum();
         while sum > RECENT_BYTES && r.len() > 1 {
-            sum -= r.pop_front().map_or(0, |d| d.1.len());
+            let Some((_, old)) = r.pop_front() else { break };
+            sum -= old.capacity();
+            Arc::try_unwrap(old).into_iter().for_each(recycle);
         }
         Ok(data)
     }

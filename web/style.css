@@ -142,6 +142,29 @@ select { appearance: none; padding-right: 34px; cursor: pointer; text-overflow: 
 #toast { position: absolute; left: 50%; top: 88px; transform: translate(-50%, -8px); background: var(--bone); color: var(--on-bone); font-weight: 600; padding: 11px 16px; border-radius: 12px; box-shadow: var(--lift); width: max-content; max-width: min(480px, calc(100% - 32px)); opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s; }
 #toast.on { opacity: 1; transform: translate(-50%, 0); }
 
+/* ------------------------------------------------------- far-off spots */
+
+#spots { position: absolute; top: 16px; right: 16px; bottom: 72px; width: 340px; max-width: calc(100% - 96px); display: flex; flex-direction: column; gap: 12px; padding: 18px 18px 18px; border-radius: 18px; }
+/* Leave the switches above and below free where the map is narrow. */
+@media (max-width: 1240px) { #spots { top: 80px; bottom: 136px; } }
+#spots .dialog-head { margin: 0; }
+#spots .dialog-head h2 { font-size: 20px; }
+#spots-note { font-size: 13px; }
+#spots-options { display: grid; gap: 4px; }
+#spots-options .seg { background: var(--fill); }
+#spots-options .seg button { flex: 1; }
+#spot-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; margin: 0 -10px; padding: 0 2px 0 4px; scrollbar-gutter: stable; }
+#spot-list::-webkit-scrollbar { width: 8px; }
+#spot-list::-webkit-scrollbar-thumb { background: var(--fill-up); border-radius: 4px; }
+#spot-list button { flex: none; display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 12px; align-items: center; padding: 6px; border-radius: 14px; text-align: left; transition: background .12s; }
+#spot-list button:hover { background: var(--fill); }
+#spot-list button[aria-current="true"] { background: var(--fill-up); }
+#spot-list button:focus-visible { outline-offset: -2px; }
+#spot-list i { display: block; width: 76px; height: 76px; border-radius: 9px; background-color: var(--void); background-repeat: no-repeat; image-rendering: pixelated; }
+#spot-list strong { display: block; font-weight: 600; }
+#spot-list small { display: block; font-size: 13px; line-height: 1.45; }
+#spots-home { flex: none; }
+
 /* ---------------------------------------------------------------- panel */
 
 #panel { display: flex; flex-direction: column; background: var(--panel); min-height: 0; min-width: 0; }
@@ -235,7 +258,7 @@ kbd { font: inherit; font-size: 12px; font-weight: 600; background: var(--fill-t
 #shot-list button + button { color: var(--soft); padding: 0 11px 0 7px; }
 #shot-list button + button:hover { color: var(--ink); }
 #shot-list button:focus-visible { outline-offset: -2px; border-radius: 9px; }
-.viewing #tools, .viewing #dock, .viewing #top { display: none; }
+.viewing #tools, .viewing #dock, .viewing #top, .viewing #spots { display: none; }
 
 /* -------------------------------------------------------------- dialogs */
 
@@ -270,6 +293,7 @@ dialog::backdrop { background: rgb(0 0 0 / .62); }
 @media (max-width: 860px) {
   body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 52vh; }
   #status, #map-options { display: none; }
+  #spots { position: fixed; inset: 10px; width: auto; max-width: none; z-index: 5; }
   #top, #tools { left: 10px; }
   #top { top: 10px; }
   #tools { top: auto; bottom: 58px; transform: none; display: flex; }

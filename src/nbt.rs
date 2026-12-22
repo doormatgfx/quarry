@@ -1,5 +1,6 @@
 //! A small borrowing NBT reader. Arrays stay as big-endian byte slices so that
-//! chunks can be scanned without copying data nobody looks at.
+//! chunks can be scanned without copying data nobody looks at. `Walk` goes
+//! further and only stops at the fields that are asked for.
 
 use anyhow::{Result, bail};
 use std::borrow::Cow;
@@ -20,10 +21,13 @@ pub enum Tag<'a> {
     LongArray(&'a [u8]),
 }
 
+#[derive(Clone)]
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
+
+const DEEPEST: u32 = 512;
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -49,7 +53,7 @@ impl<'a> Reader<'a> {
         Ok(String::from_utf8_lossy(self.take(n)?))
     }
     fn value(&mut self, ty: u8, depth: u32) -> Result<Tag<'a>> {
-        if depth > 512 {
+        if depth > DEEPEST {
             bail!("NBT nested too deeply");
         }
         Ok(match ty {
@@ -99,6 +103,117 @@ impl<'a> Reader<'a> {
             _ => bail!("unknown NBT tag type {ty}"),
         })
     }
+    /// Steps over a value.
+    fn skip(&mut self, ty: u8, depth: u32) -> Result<()> {
+        if depth > DEEPEST {
+            bail!("NBT nested too deeply");
+        }
+        let n = match ty {
+            1 => 1,
+            2 => 2,
+            3 | 5 => 4,
+            4 | 6 => 8,
+            7 => self.len()?,
+            8 => u16::from_be_bytes(self.arr()?) as usize,
+            9 => {
+                let et = self.arr::<1>()?[0];
+                let n = self.len()?;
+                match et {
+                    0 => 0,
+                    1 => n,
+                    2 => n * 2,
+                    3 | 5 => n * 4,
+                    4 | 6 => n * 8,
+                    _ => {
+                        for _ in 0..n {
+                            self.skip(et, depth + 1)?;
+                        }
+                        0
+                    }
+                }
+            }
+            10 => {
+                loop {
+                    let t = self.arr::<1>()?[0];
+                    if t == 0 {
+                        break;
+                    }
+                    let n = u16::from_be_bytes(self.arr()?) as usize;
+                    self.take(n)?;
+                    self.skip(t, depth + 1)?;
+                }
+                0
+            }
+            11 => self.len()? * 4,
+            12 => self.len()? * 8,
+            _ => bail!("unknown NBT tag type {ty}"),
+        };
+        self.take(n).map(drop)
+    }
+}
+
+/// Goes through a document from front to back. Whoever is called with a value's
+/// type has to step past that value, with `value`, `skip`, `fields` or `items`.
+#[derive(Clone)]
+pub struct Walk<'a>(Reader<'a>);
+
+impl<'a> Walk<'a> {
+    /// Starts at the fields of the root compound.
+    pub fn root(buf: &'a [u8]) -> Result<Self> {
+        let mut r = Reader { buf, pos: 0 };
+        if r.arr::<1>()?[0] != 10 {
+            bail!("NBT root is not a compound");
+        }
+        r.skip(8, 0)?;
+        Ok(Self(r))
+    }
+
+    /// Calls `f` with the name and type of every field of the compound here.
+    pub fn fields(&mut self, mut f: impl FnMut(&mut Self, &'a [u8], u8) -> Result<()>) -> Result<()> {
+        loop {
+            let ty = self.0.arr::<1>()?[0];
+            if ty == 0 {
+                return Ok(());
+            }
+            let n = u16::from_be_bytes(self.0.arr()?) as usize;
+            let key = self.0.take(n)?;
+            f(self, key, ty)?;
+        }
+    }
+
+    /// Calls `f` with the type of every item, if there is a list here. Steps
+    /// over anything else.
+    pub fn items(&mut self, ty: u8, mut f: impl FnMut(&mut Self, u8) -> Result<()>) -> Result<()> {
+        if ty != 9 {
+            return self.skip(ty);
+        }
+        let et = self.0.arr::<1>()?[0];
+        let n = self.0.len()?;
+        for _ in 0..if et == 0 { 0 } else { n } {
+            f(self, et)?;
+        }
+        Ok(())
+    }
+
+    pub fn value(&mut self, ty: u8) -> Result<Tag<'a>> {
+        self.0.value(ty, 0)
+    }
+
+    pub fn skip(&mut self, ty: u8) -> Result<()> {
+        self.0.skip(ty, 0)
+    }
+
+    /// Steps over a value and gives its bytes.
+    pub fn bytes(&mut self, ty: u8) -> Result<&'a [u8]> {
+        let start = self.0.pos;
+        self.skip(ty)?;
+        Ok(&self.0.buf[start..self.0.pos])
+    }
+}
+
+/// The value that `Walk::bytes` gave the bytes of.
+pub fn value_of(bytes: &[u8], ty: u8) -> Result<Tag<'_>> {
+    Reader { buf: bytes, pos: 0 }.value(ty, 0)
 }
 
 /// Parse a document with a named root tag, as stored on disk.

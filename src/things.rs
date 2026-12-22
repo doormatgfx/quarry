@@ -12,7 +12,6 @@ pub struct Thing {
     pub pos: [f64; 3],
     /// Degrees; 0 looks south, 90 west.
     pub yaw: f32,
-    pub pitch: f32,
     /// The fields that decide how it looks.
     pub data: Value,
 }
@@ -89,7 +88,6 @@ pub fn read_entity(t: &Tag, out: &mut Vec<Thing>) {
             id: short_id(id),
             pos: [x, y, z],
             yaw: rot.first().copied().unwrap_or(0.0) as f32,
-            pitch: rot.get(1).copied().unwrap_or(0.0) as f32,
             data: kept(t),
         });
     }
@@ -100,12 +98,16 @@ pub fn read_entity(t: &Tag, out: &mut Vec<Thing>) {
     }
 }
 
-/// Reads the block data worth drawing; chests and the like are skipped.
+/// Whether a block's extra data is worth drawing; that of chests and the like is not.
+pub fn is_drawn(id: &str) -> bool {
+    let id = short_id(id);
+    id.contains("sign") || id == "banner" || id == "skull"
+}
+
+/// Reads the block data worth drawing.
 pub fn read_block(t: &Tag) -> Option<BlockThing> {
-    let id = short_id(t.get("id").and_then(Tag::str)?);
-    if !(id.contains("sign") || id == "banner" || id == "skull") {
-        return None;
-    }
+    let id = t.get("id").and_then(Tag::str).filter(|id| is_drawn(id))?;
+    let id = short_id(id);
     let at = |k: &str| t.get(k).and_then(Tag::int).map(|v| v as i32);
     Some(BlockThing {
         id,

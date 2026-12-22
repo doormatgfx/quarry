@@ -6,6 +6,8 @@ use crate::model::Tint;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 const TABLE: &str = include_str!("data/biomes.txt");
 
@@ -26,7 +28,10 @@ struct Colormaps {
 
 pub struct Biomes {
     maps: Colormaps,
-    inner: RwLock<(FxHashMap<String, u16>, Vec<Biome>)>,
+    inner: RwLock<(FxHashMap<String, u16>, Arc<Vec<Biome>>)>,
+    /// The ids of biomes by the number they had before 1.18, once they have
+    /// come up. Chunks ask for a thousand each, too many to wait for a lock.
+    old: [AtomicU16; 256],
 }
 
 fn rgb(v: u32) -> [u8; 3] {
@@ -67,6 +72,22 @@ impl Biomes {
         Self {
             maps,
             inner: Default::default(),
+            old: [const { AtomicU16::new(u16::MAX) }; 256],
+        }
+    }
+
+    /// As `id`, for the numbers that stood for biomes before 1.18.
+    pub fn old_id(&self, assets: &Assets, number: i32) -> u16 {
+        let name = legacy(number);
+        // Numbers beyond the table all mean the same.
+        let slot = &self.old[usize::try_from(number).map_or(255, |n| n.min(255))];
+        match slot.load(Ordering::Relaxed) {
+            u16::MAX => {
+                let id = self.id(assets, name);
+                slot.store(id, Ordering::Relaxed);
+                id
+            }
+            id => id,
         }
     }
 
@@ -80,12 +101,12 @@ impl Biomes {
             return i;
         }
         let i = g.1.len() as u16;
-        g.1.push(b);
+        Arc::make_mut(&mut g.1).push(b);
         g.0.insert(name.to_string(), i);
         i
     }
 
-    pub fn snapshot(&self) -> Vec<Biome> {
+    pub fn snapshot(&self) -> Arc<Vec<Biome>> {
         self.inner.read().1.clone()
     }
 

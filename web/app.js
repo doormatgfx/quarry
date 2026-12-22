@@ -91,8 +91,18 @@ document.querySelectorAll("[data-style]").forEach((b) => (b.onclick = () => {
 $("zoom-in").onclick = () => map.zoom(2);
 $("zoom-out").onclick = () => map.zoom(0.5);
 $("show-structures").onchange = (e) => map.set({ showMarkers: e.target.checked });
+function showIcons(on) {
+  $("show-icons").checked = on;
+  $("structures-row").hidden = !on;
+  localStorage.setItem("quarry:icons", on ? "on" : "off");
+  map.set({ showIcons: on, hover: null });
+}
+$("show-icons").onchange = (e) => showIcons(e.target.checked);
 
-const applySlice = debounce(() => map.set({ ceil: $("slice").checked ? $("slice-y").value : "sky" }), 250);
+const applySlice = debounce(() => {
+  map.set({ ceil: $("slice").checked ? $("slice-y").value : "sky" });
+  if (map.sel) loadProfile(map.sel); // the suggested heights follow the map
+}, 250);
 const showSlice = () => {
   $("slice-box").hidden = !$("slice").checked;
   $("slice-out").textContent = $("slice-y").value;
@@ -143,7 +153,8 @@ const loadPlaces = async () => {
   showMarkers();
 };
 function showMarkers() {
-  const places = map.style === "activity" ? state.places ?? [] : [];
+  const spots = $("spots").hidden ? [] : listedSpots();
+  const places = map.style === "activity" && !spots.length ? state.places ?? [] : spots;
   map.set({ markers: [...(state.markers ?? []), ...places] });
   if ($("goto").open) listPlaces();
 }
@@ -178,6 +189,7 @@ function leaveDeep() {
 }
 function pickMarker(m) {
   leaveDeep();
+  if (m.spot) return goToSpot(m.spot);
   if (m.kind === "place") {
     const [x0, z0, x1, z1] = m.bounds;
     const sel = { x0, z0, x1, z1 };
@@ -201,6 +213,126 @@ function pickMarker(m) {
   $("name").value = m.label;
   setSelection(sel);
 }
+
+// ---------------------------------------------------------- far-off spots
+
+// Places away from the main area, above all those with untouched land all
+// around them: somebody was teleported there.
+const THUMB = 76, NEAR = 0.5; // pixels on screen, and pixels per block
+const about = (n) => (n >= 999_500 ? `${(n / 1e6).toFixed(1)} million` : fmt(n >= 10_000 ? Math.round(n / 1000) * 1000 : Math.round(n / 100) * 100));
+const stayed = (h) => (h * 60 < 1 ? "under a minute" : hours(h));
+let spotTimer;
+const loadSpots = async () => {
+  clearTimeout(spotTimer);
+  if (!state.world || $("spots").hidden) return;
+  const w = state.world, dim = state.dim;
+  const found = await get(`${base()}/spots`).catch((e) => ({ error: e.message }));
+  if (state.world !== w || state.dim !== dim || $("spots").hidden) return;
+  if (found.error) return void ($("spots-note").textContent = found.error);
+  if (!found.home) {
+    $("spots-note").textContent = `Reading the whole world once: ${found.total ? Math.floor((found.scanned / found.total) * 100) : 0}%`;
+    spotTimer = setTimeout(loadSpots, 700);
+    return;
+  }
+  const [hx, hz] = found.home;
+  state.home = found.home;
+  state.spots = found.list.map((s) => ({ ...s, away: Math.hypot(s.at[0] - hx, s.at[1] - hz) }));
+  listSpots();
+};
+function shownSpots() {
+  const by = document.querySelector("[data-sort][aria-pressed=true]").dataset.sort;
+  return (state.spots ?? []).filter((s) => s.apart || !$("spots-apart").checked)
+    .sort((a, b) => b[by] - a[by] || b.hours - a.hours);
+}
+const listedSpots = () => shownSpots().map((s) => ({ kind: "place", spot: s, label: s.chests ? count(s.chests, "chest", "chests") : stayed(s.hours), x: s.at[0], z: s.at[1], hours: s.hours }));
+// The picture of a spot is put together from the map's own tiles, once it scrolls into sight.
+const thumbs = new IntersectionObserver((seen) => {
+  for (const { target, isIntersecting } of seen) {
+    if (!isIntersecting) continue;
+    thumbs.unobserve(target);
+    const [x, z] = target.spot.at, r = THUMB / 2 / NEAR, parts = [];
+    for (let rz = (z - r) >> 9; rz <= (z + r) >> 9; rz++)
+      for (let rx = (x - r) >> 9; rx <= (x + r) >> 9; rx++)
+        if (map.regions.has(`${rx},${rz}`)) parts.push([`url(${base()}/tile/surface/${map.ceil}/0/${rx}/${rz})`, `${(rx * 512 - x + r) * NEAR}px ${(rz * 512 - z + r) * NEAR}px`]);
+    target.style.backgroundSize = `${512 * NEAR}px`;
+    target.style.backgroundImage = parts.map((p) => p[0]).join();
+    target.style.backgroundPosition = parts.map((p) => p[1]).join();
+  }
+}, { root: $("spot-list"), rootMargin: "160px" });
+function listSpots() {
+  const list = shownSpots();
+  const apart = $("spots-apart").checked;
+  $("spots-note").textContent = list.length
+    ? apart ? `${count(list.length, "place", "places")} with untouched land all around, so someone probably came by ${state.dim === 1 ? "portal or teleport" : "teleport"}.` : `${count(list.length, "place", "places")} far from the main area.`
+    : apart ? "Nothing here is cut off from the rest." : "Nothing here lies far from the main area.";
+  $("spots-options").hidden = !state.spots?.length;
+  $("spots-home").hidden = !state.home;
+  thumbs.disconnect();
+  $("spot-list").replaceChildren(...list.map((s) => {
+    const pic = Object.assign(el("i"), { spot: s });
+    thumbs.observe(pic);
+    const b = el("button", { onclick: () => goToSpot(s) }, pic, el("span", {},
+      el("strong", { textContent: s.at.map(fmt).join(", ") }),
+      el("small", { textContent: `${s.chests ? `${count(s.chests, "chest", "chests")}, ` : ""}${stayed(s.hours)}` }),
+      el("small", { textContent: `${about(s.away)} blocks away` })));
+    b.spot = s;
+    b.setAttribute("aria-current", s === state.spot);
+    return b;
+  }));
+  $("spot-list").scrollTop = 0;
+  showMarkers();
+}
+function goToSpot(s) {
+  state.spot = s;
+  leaveDeep();
+  const [x0, z0, x1, z1] = s.bounds, sel = { x0, z0, x1, z1 };
+  map.set({ sel });
+  map.frame(x0, z0, x1, z1, 1.6);
+  if (innerWidth <= 860) openSpots(false); // it covers the map there
+  else if (!$("spots").hidden) {
+    // In the middle of the map that the list leaves free.
+    map.view.x += $("spots").offsetWidth / 2 / map.view.s;
+    map.moved();
+  }
+  state.autoY = true;
+  setSelection(sel);
+  for (const b of $("spot-list").children) {
+    b.setAttribute("aria-current", b.spot === s);
+    if (b.spot === s) b.scrollIntoView({ block: "nearest" });
+  }
+}
+function openSpots(on) {
+  $("spots").hidden = !on;
+  $("spots-btn").setAttribute("aria-pressed", on);
+  if (!on) return showMarkers();
+  if (state.spots) listSpots();
+  else {
+    $("spots-options").hidden = $("spots-home").hidden = true;
+    $("spot-list").replaceChildren();
+    $("spots-note").textContent = "Reading the whole world once…";
+  }
+  loadSpots();
+}
+$("spots-btn").onclick = () => state.world && openSpots($("spots").hidden);
+$("spots-close").onclick = () => { openSpots(false); $("spots-btn").focus(); };
+$("spots-apart").onchange = listSpots;
+$("spots-home").onclick = () => {
+  const [x, z] = state.home;
+  map.frame(x - 400, z - 400, x + 400, z + 400);
+  if (innerWidth <= 860) openSpots(false);
+};
+document.querySelectorAll("[data-sort]").forEach((b) => (b.onclick = () => {
+  document.querySelectorAll("[data-sort]").forEach((o) => o.setAttribute("aria-pressed", o === b));
+  listSpots();
+}));
+// Up and down leaf through the spots, and the map follows.
+$("spot-list").onkeydown = (e) => {
+  const step = { ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling" }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  const next = e.target.closest("button")?.[step];
+  if (next) { next.focus(); goToSpot(next.spot); }
+};
 
 // --------------------------------------------------------------- selection
 
@@ -229,9 +361,10 @@ function fillY() {
 let profileTurn = 0;
 const loadProfile = debounce(async (s) => {
   const turn = ++profileTurn;
+  const spot = state.spot?.bounds.join() === [s.x0, s.z0, s.x1, s.z1].join() ? state.spot : null;
   try {
-    const r = await api(`${base()}/profile?x0=${s.x0}&z0=${s.z0}&x1=${s.x1}&z1=${s.z1}`);
-    const [lo, hi, a, b] = JSON.parse(r.headers.get("x-range"));
+    const r = await api(`${base()}/profile?x0=${s.x0}&z0=${s.z0}&x1=${s.x1}&z1=${s.z1}&ceil=${map.ceil}&chests=${!!spot}`);
+    const [lo, hi, a, b, buried] = JSON.parse(r.headers.get("x-range"));
     const img = await createImageBitmap(await r.blob());
     if (turn !== profileTurn) return;
     state.profile = img;
@@ -242,6 +375,10 @@ const loadProfile = debounce(async (s) => {
     showSize(map.sel);
     drawProfile();
     queuePreview();
+    if (buried && spot.told !== true) {
+      spot.told = true;
+      toast(`${count(buried, "chest", "chests")} here ${buried === 1 ? "is" : "are"} below the ground, and the height reaches down to ${buried === 1 ? "it" : "them"}.${$("hide_caves").checked ? " To export closed-off rooms too, turn off “Hide caves nobody can see”." : ""}`, 9000);
+    }
   } catch (e) {
     if (turn === profileTurn) $("profile-msg").textContent = e.message;
   }
@@ -708,11 +845,13 @@ async function openDim(i) {
   map.markers = state.markers = [];
   state.places = [];
   state.placesRead = 0;
+  state.spots = state.home = state.spot = null;
   state.scan = null;
   map.open(state.world.info.id, i, regions, at);
   setSelection(null);
   loadMarkers();
   loadPlaces();
+  openSpots(!$("spots").hidden);
 }
 
 // -------------------------------------------------------------------- tabs
@@ -768,6 +907,7 @@ addEventListener("keydown", (e) => {
   if (e.target.matches("input, select, textarea") || e.ctrlKey || e.metaKey || e.altKey || document.querySelector("dialog[open]")) return;
   if (e.key === "Escape") {
     if (!$("viewer").hidden) return closeViewer();
+    if (!$("spots").hidden) return openSpots(false);
     map.set({ sel: null });
     return setSelection(null);
   }
@@ -776,6 +916,8 @@ addEventListener("keydown", (e) => {
   const tool = { h: "pan", r: "rect", c: "circle", l: "lasso" }[k];
   if (tool) setTool(tool);
   else if (k === "g") { e.preventDefault(); openGoto(); }
+  else if (k === "f") $("spots-btn").click();
+  else if (k === "i") showIcons(!map.showIcons);
   else if (k === "+" || k === "=") map.zoom(1.5);
   else if (k === "-") map.zoom(1 / 1.5);
 });
@@ -784,6 +926,7 @@ addEventListener("resize", drawProfile);
 // ------------------------------------------------------------------- start
 
 setTool("rect");
+showIcons(localStorage.getItem("quarry:icons") !== "off");
 openTab($(localStorage.getItem("quarry:tab")) ?? tabs[0]);
 document.fonts.load(`600 13px ${FONT}`).then(() => { map.draw(); drawProfile(); });
 state.preset = "Landscape";

@@ -45,6 +45,7 @@
     </div>
     <div class="plate">
       <button id="find" title="Go to a place (G)" aria-label="Go to a place"><svg viewBox="0 0 24 24"><circle class="tone" cx="10.500" cy="10.500" r="6"/><path d="M15.500 15.500L20 20"/></svg></button>
+      <button id="spots-btn" title="Far-off spots: places nobody could have walked to (F)" aria-label="Far-off spots" aria-pressed="false" aria-controls="spots"><svg viewBox="0 0 24 24"><path class="tone" d="M4 13.500c2-3 6-3 8-1s2 5 0 6.500-6 1.500-8 0-1.500-3.500 0-5.500z"/><circle class="solid" cx="18.500" cy="5.500" r="2.200"/></svg></button>
     </div>
   </div>
 
@@ -58,12 +59,27 @@
       </div>
       <div id="heat" class="plate" hidden><i></i><span>2 min</span><span>1 h</span><span>100 h</span><b id="heat-note"></b></div>
       <div id="map-options" class="plate">
-        <label class="switch"><span>Structures</span><input type="checkbox" role="switch" id="show-structures" checked></label>
+        <label class="switch" title="Every marker on the map: players, spawn, structures and spots (I)"><span>Icons</span><input type="checkbox" role="switch" id="show-icons" checked></label>
+        <label class="switch" id="structures-row"><span>Structures</span><input type="checkbox" role="switch" id="show-structures" checked></label>
         <label class="switch"><span>Cut away above</span><input type="checkbox" role="switch" id="slice"></label>
         <label id="slice-box" class="slide" hidden><span>Height</span><output id="slice-out">40</output><input type="range" id="slice-y" min="-64" max="320" value="40" aria-label="Cut height"></label>
       </div>
     </div>
     <div id="status" class="plate" aria-live="off"></div>
+  </div>
+  <div id="spots" class="plate" role="region" aria-labelledby="spots-title" hidden>
+    <div class="dialog-head"><h2 id="spots-title">Far-off spots</h2><button class="close" id="spots-close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button></div>
+    <p id="spots-note" role="status"></p>
+    <div id="spots-options">
+      <div class="seg" role="group" aria-label="Sort by">
+        <button data-sort="chests" aria-pressed="true">Chests</button>
+        <button data-sort="hours" aria-pressed="false">Time</button>
+        <button data-sort="away" aria-pressed="false">Distance</button>
+      </div>
+      <label class="switch" title="Off, this also lists far places that a trail of visited land leads to"><span>Only places cut off from the rest</span><input type="checkbox" role="switch" id="spots-apart" checked></label>
+    </div>
+    <div id="spot-list"></div>
+    <button id="spots-home" class="btn">Back to the main area</button>
   </div>
   <div id="toast" role="status"></div>
 </main>

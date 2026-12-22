@@ -17,7 +17,8 @@ export class MapView {
     this.sel = null; // {x0,z0,x1,z1, polygon?}
     this.draft = null;
     this.markers = [];
-    this.showMarkers = true;
+    this.showMarkers = true; // structures
+    this.showIcons = true; // any marker at all
     this.regions = new Set();
     this.tiles = new Map();
     this.queue = [];
@@ -118,8 +119,8 @@ export class MapView {
           }
           t.state = "done";
           if (r.headers.has("x-partial")) {
-            t.again = performance.now() + 900;
-            setTimeout(() => this.draw(), 950);
+            t.again = performance.now() + 100;
+            setTimeout(() => this.draw(), 120);
           }
         })
         .catch(() => (t.state = "done"))
@@ -238,6 +239,7 @@ export class MapView {
   drawMarkers() {
     const g = this.g;
     this.hits = [];
+    if (!this.showIcons) return;
     g.font = `600 12.5px ${FONT}`;
     g.textBaseline = "middle";
     g.textAlign = "left";

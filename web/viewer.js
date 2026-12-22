@@ -1,14 +1,22 @@
 // A small WebGL2 viewer for the preview mesh.
 
+// Each face is one record, drawn as a fan of its four corners.
 const VERT = `#version 300 es
-layout(location=0) in vec3 pos;
-layout(location=1) in vec2 uv;
-layout(location=2) in vec4 tint;
-layout(location=3) in uvec4 info;
-layout(location=4) in vec4 nrm;
+layout(location=0) in vec3 p0;
+layout(location=1) in vec3 p1;
+layout(location=2) in vec3 p2;
+layout(location=3) in vec3 p3;
+layout(location=4) in vec4 uv01;
+layout(location=5) in vec4 uv23;
+layout(location=6) in vec4 tint;
+layout(location=7) in uvec4 info;
+layout(location=8) in vec4 nrm;
 uniform mat4 proj;
 out vec3 tex; out vec4 col; out vec3 n; flat out float water; out float dist;
 void main() {
+  int i = gl_VertexID;
+  vec3 pos = i == 0 ? p0 : i == 1 ? p1 : i == 2 ? p2 : p3;
+  vec2 uv = i == 0 ? uv01.xy : i == 1 ? uv01.zw : i == 2 ? uv23.xy : uv23.zw;
   gl_Position = proj * vec4(pos, 1.0);
   tex = vec3(uv, float(info.x + info.y * 256u));
   col = tint; n = nrm.xyz; water = float(info.w); dist = gl_Position.w;
@@ -33,6 +41,9 @@ void main() {
   light = mix(light, vec3(1.35), col.a * smoothstep(0.35, 0.8, max(t.r, max(t.g, t.b))));
   frag = vec4(c * light, t.a);
 }`;
+
+// Bytes in a face's record: corners, their places in the texture, and looks.
+const FACE = 48 + 32 + 12;
 
 // Top to bottom, in radians. Blender's cameras are given the same.
 const FOV = 0.75;
@@ -71,9 +82,9 @@ export class Viewer {
     const px = head.layers * head.texSize ** 2 * 4;
     const max = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS);
     if (head.layers > max) throw new Error(`This area uses ${head.layers} textures; your graphics card can preview ${max}.`);
-    for (const t of [this.tex]) if (t) gl.deleteTexture(t);
-    for (const b of [this.vbo, this.ibo]) if (b) gl.deleteBuffer(b);
-    if (this.vao) gl.deleteVertexArray(this.vao);
+    if (this.tex) gl.deleteTexture(this.tex);
+    if (this.vbo) gl.deleteBuffer(this.vbo);
+    for (const p of this.parts ?? []) gl.deleteVertexArray(p.vao);
 
     this.tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
@@ -82,27 +93,26 @@ export class Viewer {
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
 
-    this.vao = gl.createVertexArray();
-    gl.bindVertexArray(this.vao);
     this.vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
     gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(buf, 4 + n + px), gl.STATIC_DRAW);
-    const S = 32;
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, S, 0);
-    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, S, 12);
-    gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, S, 20);
-    gl.vertexAttribIPointer(3, 4, gl.UNSIGNED_BYTE, S, 24);
-    gl.vertexAttribPointer(4, 4, gl.BYTE, true, S, 28);
-    for (let i = 0; i < 5; i++) gl.enableVertexAttribArray(i);
-    const idx = new Uint32Array(head.faces * 6);
-    for (let f = 0, o = 0; f < head.faces; f++) {
-      const v = f * 4;
-      idx[o++] = v; idx[o++] = v + 1; idx[o++] = v + 2;
-      idx[o++] = v; idx[o++] = v + 2; idx[o++] = v + 3;
-    }
-    this.ibo = gl.createBuffer();
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+    // Solid faces come first, see-through ones after them. WebGL cannot begin in
+    // the middle of a list, so each part gets its own way into it.
+    this.parts = [[0, head.solid], [head.solid, head.faces - head.solid]].map(([first, count]) => {
+      const vao = gl.createVertexArray(), at = first * FACE;
+      gl.bindVertexArray(vao);
+      for (let c = 0; c < 4; c++) gl.vertexAttribPointer(c, 3, gl.FLOAT, false, FACE, at + c * 12);
+      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, FACE, at + 48);
+      gl.vertexAttribPointer(5, 4, gl.FLOAT, false, FACE, at + 64);
+      gl.vertexAttribPointer(6, 4, gl.UNSIGNED_BYTE, true, FACE, at + 80);
+      gl.vertexAttribIPointer(7, 4, gl.UNSIGNED_BYTE, FACE, at + 84);
+      gl.vertexAttribPointer(8, 4, gl.BYTE, true, FACE, at + 88);
+      for (let i = 0; i < 9; i++) {
+        gl.enableVertexAttribArray(i);
+        gl.vertexAttribDivisor(i, 1);
+      }
+      return { vao, count };
+    });
 
     this.head = head;
     if (!keepCamera) {
@@ -134,7 +144,6 @@ export class Viewer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     gl.useProgram(this.prog);
-    gl.bindVertexArray(this.vao);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
 
     const { yaw, pitch, dist, at } = this.cam;
@@ -147,16 +156,14 @@ export class Viewer {
     gl.uniform3fv(this.u.sunColor, mix([0.1, 0.13, 0.24], mix([0.72, 0.68, 0.6], [0.8, 0.42, 0.2], dusk), day));
     gl.uniform3fv(this.u.skyColor, mix([0.16, 0.19, 0.3], [0.56, 0.6, 0.66], day));
 
-    gl.disable(gl.BLEND);
-    gl.uniform1f(this.u.solid, 1);
-    gl.drawElements(gl.TRIANGLES, this.head.solid * 6, gl.UNSIGNED_INT, 0);
-    const rest = this.head.faces - this.head.solid;
-    if (rest) {
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.uniform1f(this.u.solid, 0);
-      gl.drawElements(gl.TRIANGLES, rest * 6, gl.UNSIGNED_INT, this.head.solid * 24);
-    }
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    this.parts.forEach(({ vao, count }, clear) => {
+      if (!count) return;
+      (clear ? gl.enable : gl.disable).call(gl, gl.BLEND);
+      gl.uniform1f(this.u.solid, clear ? 0 : 1);
+      gl.bindVertexArray(vao);
+      gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, count);
+    });
   }
 
   bind() {
@@ -258,8 +265,10 @@ export class Viewer {
     const up = [-Math.sin(yaw) * Math.sin(pitch), Math.cos(pitch), -Math.cos(yaw) * Math.sin(pitch)];
     const r = this.c.getBoundingClientRect(), ty = Math.tan(0.375), tx = (ty * r.width) / r.height;
     let [R, L, T, B, far, close] = Array(6).fill(-Infinity);
-    const step = 8 * Math.max(1, Math.floor(data.length / 8 / 400000));
-    for (let i = 0; i < data.length; i += step) {
+    const size = FACE / 4, corners = (data.length / size) * 4;
+    const step = Math.max(1, Math.floor(corners / 400000));
+    for (let c = 0; c < corners; c += step) {
+      const i = (c >> 2) * size + (c & 3) * 3;
       const dot = (v) => v[0] * data[i] + v[1] * data[i + 1] + v[2] * data[i + 2];
       const x = dot(right), y = dot(up), z = dot(d);
       R = Math.max(R, tx * z + x); L = Math.max(L, tx * z - x);

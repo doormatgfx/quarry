@@ -4,10 +4,11 @@
 use crate::assets::{Assets, TexId, asset_path};
 use crate::biome::Biomes;
 use crate::entity_models;
-use crate::model::{self, Mask, Quad, Tint, opposite};
+use crate::model::{self, Mask, Plant, Quad, Surface, Tint, Turns, opposite};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 pub type StateId = u16;
@@ -67,6 +68,10 @@ pub struct Baked {
     pub category: Category,
     pub offset: Option<(f32, f32)>,
     pub emit: u8,
+    /// Whether the position decides between several models.
+    pub varies: bool,
+    /// The turns that this choice gives each face, if that is all it does.
+    pub turns: Option<[Turns; 6]>,
     /// Nothing could be drawn although the block is not meant to be invisible.
     pub unsupported: bool,
 }
@@ -107,10 +112,12 @@ impl State {
 #[derive(Default)]
 struct Inner {
     by_key: FxHashMap<Box<str>, StateId>,
-    states: Vec<Arc<State>>,
+    states: Arc<Vec<Arc<State>>>,
 }
 
 pub struct Registry {
+    /// Sets it apart from the registries of other worlds.
+    pub id: u64,
     pub assets: Assets,
     pub biomes: Biomes,
     inner: RwLock<Inner>,
@@ -162,8 +169,10 @@ static OFFSETS: LazyLock<FxHashMap<&str, (f32, f32)>> = LazyLock::new(|| {
 
 impl Registry {
     pub fn new(assets: Assets) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let biomes = Biomes::new(&assets);
         let r = Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             assets,
             biomes,
             inner: Default::default(),
@@ -230,7 +239,7 @@ impl Registry {
             return AIR;
         }
         let id = g.states.len() as StateId;
-        g.states.push(state);
+        Arc::make_mut(&mut g.states).push(state);
         g.by_key.insert(key.into(), id);
         id
     }
@@ -239,7 +248,8 @@ impl Registry {
         self.inner.read().states[id as usize].clone()
     }
 
-    pub fn snapshot(&self) -> Vec<Arc<State>> {
+    /// Every state met so far, by its id. Costs next to nothing.
+    pub fn snapshot(&self) -> Arc<Vec<Arc<State>>> {
         self.inner.read().states.clone()
     }
 
@@ -350,6 +360,8 @@ impl Registry {
             category: categorize(s),
             offset: None,
             emit: 0,
+            varies: false,
+            turns: None,
             unsupported: false,
         };
         if s.air {
@@ -428,6 +440,16 @@ impl Registry {
                     }
                 }
                 model::untangle(quads, &self.assets);
+                for q in quads.iter_mut() {
+                    q.surface = surface_of(&self.assets, q);
+                    q.plant = plant_of(b.category, q);
+                    if q.full && q.boundary {
+                        match model::turn_of(q) {
+                            Some(t) => q.turn = t,
+                            None => q.full = false,
+                        }
+                    }
+                }
             }
         }
         if b.offset.is_none() {
@@ -445,6 +467,8 @@ impl Registry {
             }
         }
         b.solid_cube = b.occlude.iter().all(|m| *m == [0xffff; 16]);
+        b.varies = b.parts.iter().any(|p| p.choices.len() > 1);
+        b.turns = turns_of(&b);
         b
     }
 
@@ -457,6 +481,97 @@ impl Registry {
             (FluidKind::Lava, true) => "minecraft:block/lava_flow",
         })
     }
+}
+
+fn surface_of(assets: &Assets, q: &Quad) -> Surface {
+    let t = assets.tex(q.tex);
+    if t.translucent || q.force_translucent && !t.opaque {
+        Surface::Translucent
+    } else if t.opaque {
+        Surface::Solid
+    } else {
+        Surface::Cutout
+    }
+}
+
+fn plant_of(category: Category, q: &Quad) -> Plant {
+    let tint = q.overlay.map_or(q.tint, |o| o.1);
+    match tint {
+        Tint::Foliage | Tint::DryFoliage => Plant::Leaf,
+        Tint::Grass if q.surface == Surface::Solid => Plant::Grass,
+        Tint::Grass => Plant::Leaf,
+        Tint::Fixed([0x61, 0x99, 0x61]) => Plant::Evergreen,
+        Tint::Fixed([0x80, 0xa7, 0x55]) => Plant::Leaf,
+        _ if category == Category::Vegetation && q.surface == Surface::Cutout => Plant::Evergreen,
+        _ => Plant::No,
+    }
+}
+
+/// For a plain cube whose model choices only turn or mirror its textures: the
+/// kind of turn on each face. Nothing for any other block.
+fn turns_of(b: &Baked) -> Option<[Turns; 6]> {
+    if !b.solid_cube || b.parts.len() != 1 {
+        return None;
+    }
+    let choices = &b.parts[0].choices;
+    let mut out = [Turns::No; 6];
+    if choices.len() < 2 {
+        return None;
+    }
+    for (d, turns) in out.iter_mut().enumerate() {
+        let mut first: Option<&Quad> = None;
+        let mut ways: Vec<[i8; 4]> = vec![];
+        for (_, quads) in choices {
+            if quads.len() != 6 {
+                return None;
+            }
+            let q = quads.iter().find(|q| q.dir as usize == d)?;
+            if !q.full || !q.boundary {
+                return None;
+            }
+            let f = *first.get_or_insert(q);
+            if (q.tex, q.tint, q.overlay, q.emit) != (f.tex, f.tint, f.overlay, f.emit) {
+                return None;
+            }
+            // This choice's texture as a turn of the first one's.
+            let (m, n) = (q.turn, f.turn);
+            let cell = |r: usize, c: usize| m[2 + r] * n[2 + c] + m[4 + r] * n[4 + c];
+            let way = [cell(0, 0), cell(0, 1), cell(1, 0), cell(1, 1)];
+            if !ways.contains(&way) {
+                ways.push(way);
+            }
+        }
+        ways.sort_unstable();
+        const SAME: [i8; 4] = [1, 0, 0, 1];
+        const HALF: [i8; 4] = [-1, 0, 0, -1];
+        const FLIP_U: [i8; 4] = [-1, 0, 0, 1];
+        const FLIP_V: [i8; 4] = [1, 0, 0, -1];
+        const LEFT: [i8; 4] = [0, -1, 1, 0];
+        const RIGHT: [i8; 4] = [0, 1, -1, 0];
+        let is = |set: &[[i8; 4]]| {
+            let mut set = set.to_vec();
+            set.sort_unstable();
+            set == ways
+        };
+        *turns = if is(&[SAME]) {
+            Turns::No
+        } else if is(&[SAME, LEFT, HALF, RIGHT]) {
+            Turns::Quarter
+        } else if is(&[SAME, FLIP_U, FLIP_V, HALF]) {
+            Turns::Flips
+        } else if is(&[SAME, FLIP_U]) {
+            Turns::MirrorU
+        } else if is(&[SAME, FLIP_V]) {
+            Turns::MirrorV
+        } else if is(&[SAME, HALF]) {
+            Turns::Half
+        } else if ways.len() == 8 {
+            Turns::Any
+        } else {
+            return None;
+        };
+    }
+    Some(out)
 }
 
 fn as_choices(v: &Value) -> Vec<&Value> {

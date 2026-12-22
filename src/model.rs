@@ -3,6 +3,7 @@
 
 use crate::assets::{Assets, TexId, asset_path, full_id};
 use rustc_hash::FxHashMap;
+use serde::Serialize;
 use serde_json::Value;
 
 pub type V3 = [f32; 3];
@@ -31,6 +32,43 @@ pub enum Tint {
     Water,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Surface {
+    Solid,
+    Cutout,
+    Translucent,
+    Water,
+}
+
+/// How much a material reacts to the season control in Blender.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Plant {
+    No,
+    Grass,
+    Leaf,
+    Evergreen,
+}
+
+/// Random texture turns that the material makes, block by block, so that the
+/// faces themselves can be joined.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Turns {
+    #[default]
+    No,
+    /// Any of the four quarter turns.
+    Quarter,
+    /// Mirrored along either side, or both.
+    Flips,
+    MirrorU,
+    MirrorV,
+    /// Upright or upside down.
+    Half,
+    /// All eight ways a square fits on itself.
+    Any,
+}
+
 #[derive(Clone, Debug)]
 pub struct Quad {
     /// Corners in block space (0..1), counter-clockwise seen from the front.
@@ -51,6 +89,11 @@ pub struct Quad {
     /// A second texture painted over this one (grass side overlays).
     pub overlay: Option<(TexId, Tint)>,
     pub force_translucent: bool,
+    // The rest is known once the quad has become part of a block.
+    pub surface: Surface,
+    pub plant: Plant,
+    /// For a full face, how it wears its texture; see `turn_of`.
+    pub turn: [i8; 6],
 }
 
 pub fn sub(a: V3, b: V3) -> V3 {
@@ -103,6 +146,9 @@ impl Quad {
             full: false,
             overlay: None,
             force_translucent: false,
+            surface: Surface::Solid,
+            plant: Plant::No,
+            turn: [0; 6],
         };
         q.classify();
         q
@@ -162,6 +208,27 @@ impl Quad {
             && self.uv[1] != self.uv[3];
         self.full = self.mask == [0xffff; 16] && [a0, a1, b0, b1].into_iter().all(exact) && uv_unit;
     }
+}
+
+/// How a whole block face wears its texture: the texture corner at the face's
+/// origin, then the steps along its two axes.
+pub fn turn_of(q: &Quad) -> Option<[i8; 6]> {
+    let (a, b) = face_axes([1, 2, 0][q.dir as usize / 2]);
+    let at = |x: f32, y: f32| {
+        (0..4)
+            .find(|&i| (q.p[i][a] - x).abs() < 0.01 && (q.p[i][b] - y).abs() < 0.01)
+            .map(|i| q.uv[i])
+    };
+    let (o, u, v) = (at(0.0, 0.0)?, at(1.0, 0.0)?, at(0.0, 1.0)?);
+    let r = |t: f32| t.round() as i8;
+    Some([
+        r(o[0]),
+        r(o[1]),
+        r(u[0] - o[0]),
+        r(u[1] - o[1]),
+        r(v[0] - o[0]),
+        r(v[1] - o[1]),
+    ])
 }
 
 /// In-plane axes for a boundary with the given normal axis. Both sides of a

@@ -1,10 +1,11 @@
 //! Finding Blender and driving it in the background.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
+use std::thread::JoinHandle;
 
 pub const SCRIPT: &str = include_str!("../blender/quarry_blender.py");
 const MANIFEST: &str = include_str!("../blender/blender_manifest.toml");
@@ -106,17 +107,18 @@ fn home() -> String {
         .into_owned()
 }
 
-/// Run the import script headless and save a `.blend`.
-pub fn build(
-    b: &Blender,
-    scene: &Path,
-    out: &Path,
-    progress: &(dyn Fn(&str, f32) + Sync),
-) -> Result<()> {
-    let script = scene.join("quarry_blender.py");
+/// Run the import script headless to save a `.blend`. With `early` this can be
+/// called before the scene is there: Blender starts up, and then waits until
+/// `finish` tells it to go ahead.
+pub fn build(b: &Blender, scene: &Path, out: &Path, early: bool) -> Result<Job> {
     let mut c = b.command();
     c.args(["--background", "--factory-startup", "-noaudio"]);
-    run(c, &script, &[scene.as_os_str(), out.as_os_str()], out, "Building .blend in Blender", progress)
+    let mut args = vec![scene.as_os_str(), out.as_os_str()];
+    if early {
+        args.push("--early".as_ref());
+        c.stdin(Stdio::piped());
+    }
+    Job::start(c, scene.join("quarry_blender.py"), &args, out)
 }
 
 /// What to make of a finished `.blend` without opening Blender's window.
@@ -157,63 +159,95 @@ pub fn render(
     c.args(["--background", "--factory-startup", "-noaudio"]).arg(blend);
     let o = serde_json::to_string(opts)?;
     let stage = if opts.video { "Rendering the film" } else { "Rendering the picture" };
-    run(c, &script, &["--render".as_ref(), out.as_os_str(), o.as_ref()], out, stage, progress)
+    let job = Job::start(c, script, &["--render".as_ref(), out.as_os_str(), o.as_ref()], out)?;
+    job.finish(stage, progress).map_err(|e| anyhow!(e.why))
 }
 
-fn run(
-    mut c: Command,
-    script: &Path,
-    args: &[&std::ffi::OsStr],
-    out: &Path,
-    stage: &str,
-    progress: &(dyn Fn(&str, f32) + Sync),
-) -> Result<()> {
-    std::fs::write(script, SCRIPT)?;
-    let label = format!("{:?}", c.get_program());
-    let mut child = c
-        .args(["--python-exit-code", "3", "--python"])
-        .arg(script)
-        .arg("--")
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("starting {label}"))?;
-    let err = child.stderr.take().unwrap();
-    let errors = std::thread::spawn(move || {
-        BufReader::new(err)
+/// Blender busy with the script, or waiting to begin.
+pub struct Job {
+    child: Option<Child>,
+    script: PathBuf,
+    out: PathBuf,
+    errors: Option<JoinHandle<String>>,
+}
+
+pub struct Failed {
+    pub why: String,
+    /// Whether it ever got to work.
+    pub began: bool,
+}
+
+impl Job {
+    fn start(mut c: Command, script: PathBuf, args: &[&std::ffi::OsStr], out: &Path) -> Result<Self> {
+        std::fs::write(&script, SCRIPT)?;
+        let label = format!("{:?}", c.get_program());
+        let mut child = c
+            .args(["--python-exit-code", "3", "--python"])
+            .arg(&script)
+            .arg("--")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("starting {label}"))?;
+        let err = child.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || {
+            BufReader::new(err)
+                .lines()
+                .map_while(Result::ok)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        Ok(Self { child: Some(child), script, out: out.to_path_buf(), errors: Some(errors) })
+    }
+
+    /// See it through to the end.
+    pub fn finish(mut self, stage: &str, progress: &(dyn Fn(&str, f32) + Sync)) -> Result<(), Failed> {
+        let mut child = self.child.take().unwrap();
+        if let Some(mut waiting) = child.stdin.take() {
+            // If it is gone already, that shows soon enough.
+            let _ = waiting.write_all(b"go\n");
+        }
+        let (mut log, mut began) = (String::new(), false);
+        for l in BufReader::new(child.stdout.take().unwrap())
             .lines()
             .map_while(Result::ok)
-            .collect::<Vec<_>>()
-            .join("\n")
-    });
-    let mut log = String::new();
-    for l in BufReader::new(child.stdout.take().unwrap())
-        .lines()
-        .map_while(Result::ok)
-    {
-        if let Some(p) = l
-            .strip_prefix("QUARRY ")
-            .and_then(|p| p.parse::<f32>().ok())
         {
-            progress(stage, p);
+            if let Some(p) = l
+                .strip_prefix("QUARRY ")
+                .and_then(|p| p.parse::<f32>().ok())
+            {
+                began = true;
+                progress(stage, p);
+            }
+            log.push_str(&l);
+            log.push('\n');
         }
-        log.push_str(&l);
-        log.push('\n');
-    }
-    let status = child.wait()?;
-    log.push_str(&errors.join().unwrap_or_default());
-    let _ = std::fs::remove_file(script);
-    if !status.success() || !out.exists() {
+        let status = child.wait();
+        log.push_str(&self.errors.take().and_then(|e| e.join().ok()).unwrap_or_default());
+        if status.is_ok_and(|s| s.success()) && self.out.exists() {
+            return Ok(());
+        }
         let tail: Vec<&str> = log
             .lines()
             .rev()
             .filter(|l| !l.trim().is_empty())
             .take(6)
             .collect();
-        bail!("{}", tail.into_iter().rev().collect::<Vec<_>>().join(" / "));
+        let why = tail.into_iter().rev().collect::<Vec<_>>().join(" / ");
+        Err(Failed { why, began })
     }
-    Ok(())
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.script);
+        if let Some(mut child) = self.child.take() {
+            // It hears that there will be no scene, and leaves.
+            child.stdin = None;
+            std::thread::spawn(move || child.wait());
+        }
+    }
 }
 
 /// Open a finished file in Blender's normal window.

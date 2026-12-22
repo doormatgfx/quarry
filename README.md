@@ -27,9 +27,18 @@ Quarry only reads worlds. Close a world in the game first if you want the latest
 
 - **Surface**, **Height**, **Biomes** and **Activity** views. Zoom in far enough and every block shows its real texture.
 - **Activity** colours every chunk by the time players have spent in it, from minutes to hundreds of hours. The busiest places get a marker; click one to select that base.
-- **Cut away above** slices the world at a height, which shows caves, mines and the Nether.
+- **Cut away above** slices the world at a height, which shows caves, mines and the Nether. The heights suggested for a selection follow it.
 - **G** searches every structure in the world, or jumps to coordinates.
-- Keys: `R` rectangle, `C` circle, `L` lasso, `H` move, `+` `-` zoom, `Esc` clear.
+- **Icons** hides every marker at once, for a clean map.
+- Keys: `R` rectangle, `C` circle, `L` lasso, `H` move, `F` far-off spots, `I` icons, `+` `-` zoom, `Esc` clear.
+
+### Far-off spots
+
+Walking or flying leaves a trail of visited chunks. A place that players visited with untouched land all around it was reached some other way, usually a teleport. **F** lists those places with a picture of each, sorted by how many chests are there, how long players stayed, or how far out it is. Click one, or leaf through with the arrow keys, and the map goes there and selects it, deep enough to include chests below the ground.
+
+Chests, barrels and shulker boxes are counted unless they still hold the untouched loot of a structure, so a base shows up even when it is underground or was only visited for a minute. Turn off **Only places cut off from the rest** to add far bases that a trail does lead to.
+
+The first time, the whole world has to be read, which took half a minute for a server world of 6,700 region files. After that the list opens at once.
 
 ### Server worlds
 
@@ -121,15 +130,15 @@ Faces are kept to what the picture needs:
 - Neighbouring faces that are exactly alike are joined: the same texture, turned the same way, with the same tint. So are level water, and things stacked on each other such as kelp stalks and walls of glass panes. The render is the same, pixel for pixel. `--separate` keeps every block face on its own.
 - **Merge flat areas into large faces** goes one step further for grass, dirt, sand, stone and the like, which the game turns or mirrors at random block by block. The Blender material makes those turns instead, so whole flat areas become one face. It looks the same, though a given block may be turned another way than in the game. It is switched on by itself for selections that are worked in pieces. A GLB has no such material, so there a merged surface repeats its texture unturned.
 
-Measured on a Minecraft 1.16 server world, on a 16-core machine with 32 GB of memory and a 12 GB graphics card:
+Measured on a Minecraft 1.16 server world, on an 8-core machine with 32 GB of memory and a 12 GB graphics card. A picture is timed from starting Blender to the finished file, with the memory it takes:
 
-| Selection | Blocks | Faces | Export to .blend | .blend | In Blender |
+| Selection | Blocks | Faces | Export to .blend | .blend | A 1080p picture |
 | --- | --- | --- | --- | --- | --- |
-| 1024 × 1024 | 68 million | 2.3 million (6.0 million unjoined) | 10 s | 95 MB | |
-| 2048 × 2048 | 272 million | 9.6 million | 40 s | 407 MB | Cycles, 1080p: 19 s, 8 GB of memory |
-| 4096 × 4096 | 1.1 billion | 37.6 million | 3 min | 1.5 GB | opens in 7 GB; EEVEE, 1080p: 2 min |
+| 1024 × 1024 | 68 million | 2.3 million (6.0 million unjoined) | 3 s | 95 MB | EEVEE: 16 s, 2 GB. Cycles: 31 s, 3 GB |
+| 2048 × 2048 | 272 million | 9.6 million | 7 s | 407 MB | EEVEE: 23 s, 5 GB. Cycles: 36 s, 7 GB |
+| 4096 × 4096 | 1.1 billion | 37.5 million | 29 s | 1.5 GB | EEVEE: 2 min, 18 GB |
 
-From there on Blender is the limit, not Quarry. Opening a file takes about 200 MB per million faces, a Cycles render about 900 MB per million, so the 4096 × 4096 piece renders with EEVEE but not with Cycles on 32 GB. For a close shot inside a huge scene, tick **Render > Simplify > Culling > Camera Cull** in Blender: the pieces are marked for it, and Cycles then loads only those near the view. Pieces off camera no longer cast shadows into the picture, which is why it is off to begin with.
+From there on Blender is the limit, not Quarry. Opening a file takes about 200 MB per million faces, a Cycles render about 750 MB per million, so the 4096 × 4096 piece renders with EEVEE but not with Cycles on 32 GB. For a close shot inside a huge scene, tick **Render > Simplify > Culling > Camera Cull** in Blender: the pieces are marked for it, and Cycles then loads only those near the view. Pieces off camera no longer cast shadows into the picture, which is why it is off to begin with.
 
 The 3D preview and GLB export still hold everything in memory at once; the preview stops at about 1.6 million columns (1,260 × 1,260 blocks).
 
@@ -156,7 +165,7 @@ quarry export "My World" --from=100,50,-200 --to=260,120,-40 --look dawn --skins
 - Not every creature has a model yet: bats, bees, turtles, fish, dolphins, foxes, pandas and the newer mobs are left out and listed after the export. Rabbits and magma cubes are only drawn with textures from before the 2025 redraw. Creatures stand in a neutral pose.
 - Things indoors and underground (item frames, armour stands, villagers in houses) follow the same rule as blocks: with **Hide caves nobody can see** ticked, they are left out.
 - Sign text uses the game's own font for plain Latin letters; other alphabets and hanging signs are skipped. Dragon heads and copper golem statues are left out.
-- A film is rendered frame by frame and takes minutes. Lower the size or keep to **Quick (EEVEE)** for a draft.
+- A film is rendered frame by frame and takes minutes: at 1080p, a piece of 1536 × 1024 blocks needs about 3 seconds a frame with EEVEE and 7 with Cycles. Lower the size or keep to **Quick (EEVEE)** for a draft.
 - Mod blocks with ordinary block models work. Mod blocks drawn by code do not, and are listed after an export.
 - Sides where the selection cuts through the ground are closed, and caves deep inside are skipped to save faces. Both can be turned off.
 - Along the edge of a selection, treetops whose trunk is outside it are removed. Further in, leaves and logs that hang in the air are kept as they are.

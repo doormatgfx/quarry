@@ -6,12 +6,17 @@ use crate::blender;
 use crate::blocks::Registry;
 use crate::mesh::{Face, Material, Mesh, Sink, Stats, Surface, Turns, glow_weight};
 use crate::model::{V3, normal};
+use crate::weld::{self, Object, put, shares, starts};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::JoinHandle;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -125,8 +130,8 @@ fn fresh_dir(base: &Path, name: &str) -> PathBuf {
     p
 }
 
-/// Only the scene folder, for a Blender that is already open and listening.
-/// Just the scene folder, written tile by tile as `feed` produces them.
+/// Only the scene folder, for a Blender that is already open and listening,
+/// written tile by tile as `feed` produces them.
 pub fn scene_only(
     reg: &Registry,
     eo: &ExportOptions,
@@ -145,7 +150,7 @@ pub fn scene_only(
 
 /// Export a selection of any size. `feed` meshes it and hands the faces over
 /// one tile at a time; they go straight to disk, so nothing large is held.
-pub fn run_tiles(
+pub fn run(
     reg: &Registry,
     eo: &ExportOptions,
     source: Value,
@@ -155,143 +160,105 @@ pub fn run_tiles(
     if !(eo.blend || eo.glb || eo.raw) {
         bail!("choose at least one output format");
     }
-    if eo.glb {
-        // A GLB is one file with everything in it, so it needs it all at once.
-        let mut parts: Vec<Vec<Face>> = Vec::new();
-        let mut mesh = feed(&mut |_, faces, _| {
-            parts.push(faces);
-            Ok(())
-        })?;
-        mesh.faces = parts.into_iter().flatten().collect();
-        return run(reg, mesh, eo, source, progress);
+    // Blender may run with another working directory, so paths must be absolute.
+    let base = std::path::absolute(eo.out_dir.clone().unwrap_or_else(default_dir))?;
+    let folder = fresh_dir(&base, &clean_name(&eo.name));
+    std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+    let done = write_all(reg, eo, &folder, source, progress, feed);
+    if done.is_err() {
+        let _ = std::fs::remove_dir_all(&folder);
     }
+    done
+}
+
+fn write_all(
+    reg: &Registry,
+    eo: &ExportOptions,
+    folder: &Path,
+    source: Value,
+    progress: &(dyn Fn(&str, f32) + Sync),
+    feed: &mut dyn FnMut(&mut Sink) -> Result<Mesh>,
+) -> Result<Output> {
     let t0 = std::time::Instant::now();
     let name = clean_name(&eo.name);
-    let base = std::path::absolute(eo.out_dir.clone().unwrap_or_else(default_dir))?;
-    let folder = fresh_dir(&base, &name);
-    std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
     let raw = folder.join("scene");
-    let mut w = SceneWriter::new(&raw, eo.weld)?;
-    let fed = feed(&mut |m, faces, tile| w.add(m, &faces, tile));
-    let mut mesh = match fed {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&folder);
-            return Err(e);
-        }
+    let mut scene = match eo.blend || eo.raw {
+        true => Some(SceneWriter::new(&raw, eo.weld)?),
+        false => None,
     };
+    let blend = folder.join(format!("{name}.blend"));
+    let blender = if eo.blend { blender::find() } else { None };
+    // It takes a moment to start, and can do that while the scene is on its way.
+    let mut early = blender.as_ref().and_then(|b| blender::build(b, &raw, &blend, true).ok());
+    let mut all = Vec::new();
+    let mut mesh = feed(&mut |mesh, faces, tile| match &mut scene {
+        Some(s) if !eo.glb => s.add(mesh, &faces, tile),
+        // A GLB is one file with everything in it, so it needs it all at once.
+        _ => {
+            all.extend(faces);
+            Ok(())
+        }
+    })?;
     if !eo.lights {
         mesh.lights.clear();
     }
-    progress("Writing scene", 0.0);
-    let objects = w.finish(&reg.assets, &mesh, eo, &name, source)?;
     let mut out = Output {
-        folder: folder.clone(),
+        folder: folder.to_path_buf(),
         files: vec![],
         stats: mesh.stats.clone(),
         materials: mesh.materials.len(),
-        objects,
+        objects: 0,
         lights: mesh.lights.len(),
         seconds: 0.0,
         notes: vec![],
     };
-    drop(mesh);
-    (out.files, out.notes) = blend_or_keep(eo, &folder, &raw, &name, progress)?;
-    out.seconds = t0.elapsed().as_secs_f32();
-    Ok(out)
-}
-
-/// Turn a written scene folder into a `.blend`, keeping the folder if asked
-/// to or if Blender cannot do it.
-fn blend_or_keep(
-    eo: &ExportOptions,
-    folder: &Path,
-    raw: &Path,
-    name: &str,
-    progress: &(dyn Fn(&str, f32) + Sync),
-) -> Result<(Vec<PathBuf>, Vec<String>)> {
-    let (mut files, mut notes) = (Vec::new(), Vec::new());
-    let mut keep = eo.raw;
-    if eo.blend {
-        let blend = folder.join(format!("{name}.blend"));
-        match blender::find() {
-            Some(b) => {
-                progress("Building .blend in Blender", 0.0);
-                match blender::build(&b, raw, &blend, progress) {
-                    Ok(()) => files.push(blend),
-                    Err(e) => {
-                        keep = true;
-                        notes.push(format!("Blender could not build the file: {e:#}. The scene folder was kept so you can import it with the add-on."));
-                    }
-                }
-            }
-            None => {
-                keep = true;
-                notes.push("Blender was not found, so the scene folder was kept instead. Import it with the Quarry add-on, or set the path with --blender.".into());
-            }
+    if eo.glb {
+        progress("Writing GLB", 0.0);
+        mesh.faces = all;
+        let p = folder.join(format!("{name}.glb"));
+        std::fs::write(&p, glb(&reg.assets, &mesh, eo))?;
+        out.files.push(p);
+        let mut used = vec![0; mesh.groups.len()];
+        mesh.faces.iter().flatten().for_each(|f| used[f.group as usize] = 1);
+        out.objects = used.iter().sum();
+        if let Some(s) = &mut scene {
+            s.add(&mesh, &mesh.faces, None)?;
         }
+        mesh.faces = vec![];
+    }
+    let Some(scene) = scene else {
+        out.seconds = t0.elapsed().as_secs_f32();
+        return Ok(out);
+    };
+    progress("Writing scene", 0.0);
+    out.objects = scene.finish(&reg.assets, &mesh, eo, &name, source)?;
+    drop(mesh);
+
+    let mut keep = eo.raw;
+    if eo.blend && let Some(b) = blender {
+        let stage = "Building .blend in Blender";
+        progress(stage, 0.0);
+        let mut built = early.take().map(|e| e.finish(stage, progress));
+        if !matches!(&built, Some(Ok(())) | Some(Err(blender::Failed { began: true, .. }))) {
+            // Waiting for the scene did not work out, so once more without.
+            built = Some(blender::build(&b, &raw, &blend, false)?.finish(stage, progress));
+        }
+        match built {
+            Some(Err(e)) => {
+                keep = true;
+                out.notes.push(format!("Blender could not build the file: {}. The scene folder was kept so you can import it with the add-on.", e.why));
+            }
+            _ => out.files.push(blend),
+        }
+    } else if eo.blend {
+        keep = true;
+        out.notes.push("Blender was not found, so the scene folder was kept instead. Import it with the Quarry add-on, or set the path with --blender.".into());
     }
     if keep {
-        files.push(raw.to_path_buf());
+        out.files.push(raw);
     } else {
         std::fs::remove_dir_all(raw)?;
     }
-    Ok((files, notes))
-}
-
-/// Export a mesh that is already in memory.
-pub fn run(
-    reg: &Registry,
-    mut mesh: Mesh,
-    eo: &ExportOptions,
-    source: Value,
-    progress: &(dyn Fn(&str, f32) + Sync),
-) -> Result<Output> {
-    let t0 = std::time::Instant::now();
-    if !(eo.blend || eo.glb || eo.raw) {
-        bail!("choose at least one output format");
-    }
-    if !eo.lights {
-        mesh.lights.clear();
-    }
-    let name = clean_name(&eo.name);
-    // Blender may run with another working directory, so paths must be absolute.
-    let base = std::path::absolute(eo.out_dir.clone().unwrap_or_else(default_dir))?;
-    let folder = fresh_dir(&base, &name);
-    std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
-    let mut files = Vec::new();
-    if eo.glb {
-        progress("Writing GLB", 0.0);
-        let p = folder.join(format!("{name}.glb"));
-        std::fs::write(&p, glb(&reg.assets, &mesh, eo))?;
-        files.push(p);
-    }
-    let objects = mesh
-        .faces
-        .iter()
-        .map(|f| f.group)
-        .collect::<FxHashSet<_>>()
-        .len();
-    let mut out = Output {
-        folder: folder.clone(),
-        files: vec![],
-        stats: mesh.stats.clone(),
-        materials: mesh.materials.len(),
-        objects,
-        lights: mesh.lights.len(),
-        seconds: 0.0,
-        notes: vec![],
-    };
-    if eo.blend || eo.raw {
-        progress("Writing scene", 0.0);
-        let raw = folder.join("scene");
-        write_scene(&reg.assets, &mesh, eo, &raw, &name, source)?;
-        drop(mesh);
-        let (more, notes) = blend_or_keep(eo, &folder, &raw, &name, progress)?;
-        files.extend(more);
-        out.notes = notes;
-    }
-    out.files = files;
     out.seconds = t0.elapsed().as_secs_f32();
     Ok(out)
 }
@@ -405,7 +372,7 @@ fn companion(assets: &Assets, t: TexId, suffix: &str) -> Option<(String, Vec<u8>
 // ---------------------------------------------------------- scene for Blender
 
 /// Blender is Z-up: game (x, y, z) becomes (x, -z, y).
-fn to_blender(p: V3, c: V3) -> V3 {
+pub fn to_blender(p: V3, c: V3) -> V3 {
     [p[0] - c[0], -(p[2] - c[2]), p[1] - c[1]]
 }
 
@@ -414,23 +381,12 @@ fn center(mesh: &Mesh) -> V3 {
     [(mesh.size[0] / 2) as f32, 0.0, (mesh.size[2] / 2) as f32]
 }
 
-fn write_scene(
-    assets: &Assets,
-    mesh: &Mesh,
-    eo: &ExportOptions,
-    dir: &Path,
-    name: &str,
-    source: Value,
-) -> Result<()> {
-    let mut w = SceneWriter::new(dir, eo.weld)?;
-    w.add(mesh, &mesh.faces, None)?;
-    w.finish(assets, mesh, eo, name, source).map(|_| ())
-}
-
 /// A scene folder being written: the faces as they come, then all the rest.
 pub struct SceneWriter {
     dir: PathBuf,
-    bin: std::io::BufWriter<std::fs::File>,
+    /// Takes the arrays to the disk, while the next tile is already being made.
+    queue: Option<SyncSender<Vec<Object>>>,
+    porter: Option<JoinHandle<std::io::Result<()>>>,
     at: u64,
     objects: Vec<Value>,
     names: FxHashSet<String>,
@@ -440,9 +396,19 @@ pub struct SceneWriter {
 impl SceneWriter {
     pub fn new(dir: &Path, weld: bool) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
+        let mut bin = std::fs::File::create(dir.join("mesh.bin"))?;
+        // Nothing waits in between, so there is never more than one tile on its way.
+        let (queue, tiles) = sync_channel::<Vec<Object>>(0);
+        let porter = std::thread::spawn(move || {
+            for o in tiles.into_iter().flatten() {
+                bin.write_all(&o.data)?;
+            }
+            Ok(())
+        });
         Ok(Self {
             dir: dir.to_path_buf(),
-            bin: std::io::BufWriter::new(std::fs::File::create(dir.join("mesh.bin"))?),
+            queue: Some(queue),
+            porter: Some(porter),
             at: 0,
             objects: Vec::new(),
             names: FxHashSet::default(),
@@ -452,31 +418,21 @@ impl SceneWriter {
 
     /// Append the faces of one tile as objects, one per group. `mesh` is only
     /// consulted for what the faces refer to.
-    pub fn add(&mut self, mesh: &Mesh, faces: &[Face], tile: Option<[i32; 2]>) -> Result<()> {
-        use std::io::Write;
-        let mut by_group: Vec<Vec<u32>> = vec![Vec::new(); mesh.groups.len()];
-        for (i, f) in faces.iter().enumerate() {
-            by_group[f.group as usize].push(i as u32);
-        }
+    pub fn add(&mut self, mesh: &Mesh, faces: &[Vec<Face>], tile: Option<[i32; 2]>) -> Result<()> {
         let c = center(mesh);
-        let weld = self.weld;
-        let built: Vec<(Value, Vec<u8>, usize)> = by_group
-            .par_iter()
-            .enumerate()
-            .filter(|(_, l)| !l.is_empty())
-            .map(|(g, list)| {
-                // Mobs and players get their own origin, at their feet.
-                let stand = mesh.stands.iter().find(|s| s.group == g as u32);
-                let (mut v, data) = object_data(faces, &mesh.groups[g], list, c, stand.map(|s| s.origin), weld);
-                if let Some(s) = stand {
-                    v["origin"] = json!(to_blender(s.origin, c));
-                    v["kind"] = json!(s.kind);
-                }
-                (v, data, g)
-            })
-            .collect();
-        for (mut v, data, g) in built {
-            let group = &mesh.groups[g];
+        // Mobs and players get their own origin, at their feet.
+        let stand = |g: u32| mesh.stands.iter().find(|s| s.group == g);
+        let objects = weld::objects(faces, self.weld, &|g| stand(g).map_or(c, |s| s.origin));
+        for o in &objects {
+            let group = &mesh.groups[o.group as usize];
+            let mut v = json!({ "verts": o.verts, "faces": o.faces, "materials": o.materials });
+            if o.clean {
+                v["clean"] = json!(true);
+            }
+            if let Some(s) = stand(o.group) {
+                v["origin"] = json!(to_blender(s.origin, c));
+                v["kind"] = json!(s.kind);
+            }
             let piece = |[x, z]: [i32; 2]| format!("{group} x{x} z{z}");
             // Each tile holds its own piece of every layer.
             let mut name = match tile {
@@ -497,21 +453,39 @@ impl SceneWriter {
             self.names.insert(name.clone());
             v["name"] = json!(name);
             v["offset"] = json!(self.at);
-            self.at += data.len() as u64;
-            self.bin.write_all(&data)?;
+            self.at += o.data.len() as u64;
             self.objects.push(v);
+        }
+        if self.queue.as_ref().is_none_or(|q| q.send(objects).is_err()) {
+            self.arrive()?;
+            bail!("the scene folder can no longer be written to");
         }
         Ok(())
     }
 
+    /// Wait until everything is on the disk.
+    fn arrive(&mut self) -> Result<()> {
+        self.queue = None;
+        match self.porter.take().map(JoinHandle::join) {
+            Some(Ok(done)) => done.with_context(|| format!("writing to {}", self.dir.display())),
+            Some(Err(_)) => bail!("writing to {} broke off", self.dir.display()),
+            None => Ok(()),
+        }
+    }
+
     /// Write the textures and the description. Gives the number of objects.
     pub fn finish(mut self, assets: &Assets, mesh: &Mesh, eo: &ExportOptions, name: &str, source: Value) -> Result<usize> {
-        std::io::Write::flush(&mut self.bin)?;
-        let dir = self.dir.as_path();
+        self.arrive()?;
         let objects = std::mem::take(&mut self.objects);
         let count = objects.len();
-        finish_scene(assets, mesh, eo, dir, name, source, objects)?;
+        finish_scene(assets, mesh, eo, &self.dir, name, source, objects)?;
         Ok(count)
+    }
+}
+
+impl Drop for SceneWriter {
+    fn drop(&mut self) {
+        let _ = self.arrive();
     }
 }
 
@@ -527,26 +501,25 @@ fn finish_scene(
     let tex_dir = dir.join("textures");
     std::fs::create_dir_all(&tex_dir)?;
     let infos = name_materials(assets, &mesh.materials);
-    let mut images: FxHashMap<String, Vec<u8>> = FxHashMap::default();
+    enum Image {
+        Texture(TexId),
+        Glow(TexId),
+        File(Vec<u8>),
+    }
+    let mut images: FxHashMap<String, Image> = FxHashMap::default();
     let mut mats = Vec::new();
     for (m, i) in mesh.materials.iter().zip(&infos) {
         let t = assets.tex(m.tex);
-        let png = |t: TexId| {
-            let t = assets.tex(t);
-            encode_png(t.w, t.h * t.frames, &t.rgba)
-        };
-        images.entry(i.color.clone()).or_insert_with(|| png(m.tex));
+        images.entry(i.color.clone()).or_insert(Image::Texture(m.tex));
         if let (Some(o), Some(n)) = (m.overlay, &i.overlay) {
-            images.entry(n.clone()).or_insert_with(|| png(o));
+            images.entry(n.clone()).or_insert(Image::Texture(o));
         }
         if let Some(g) = &i.glow {
-            images
-                .entry(g.clone())
-                .or_insert_with(|| encode_png(t.w, t.h * t.frames, &glow_image(assets, m.tex)));
+            images.entry(g.clone()).or_insert(Image::Glow(m.tex));
         }
         let mut pbr = |s: &str| {
             let (n, data) = companion(assets, m.tex, s)?;
-            images.entry(n.clone()).or_insert(data);
+            images.entry(n.clone()).or_insert(Image::File(data));
             Some(n)
         };
         let (normal, spec) = (pbr("_n"), pbr("_s"));
@@ -571,9 +544,18 @@ fn finish_scene(
             "look": look_of(&i.color),
         }));
     }
-    images
-        .par_iter()
-        .try_for_each(|(n, d)| std::fs::write(tex_dir.join(format!("{n}.png")), d))?;
+    images.into_par_iter().try_for_each(|(name, image)| {
+        let png = |t: TexId, rgba: &[u8]| {
+            let t = assets.tex(t);
+            encode_png(t.w, t.h * t.frames, rgba)
+        };
+        let data = match image {
+            Image::Texture(t) => png(t, &assets.tex(t).rgba),
+            Image::Glow(t) => png(t, &glow_image(assets, t)),
+            Image::File(data) => data,
+        };
+        std::fs::write(tex_dir.join(format!("{name}.png")), data)
+    })?;
 
     let c = center(mesh);
     let lights: Vec<Value> = mesh
@@ -652,64 +634,11 @@ fn look_of(tex: &str) -> [f32; 2] {
     }
 }
 
-/// Arrays for one object: positions, corner→vertex, UVs, tint+sky, material slots.
-fn object_data(faces: &[Face], name: &str, list: &[u32], c: V3, origin: Option<V3>, weld: bool) -> (Value, Vec<u8>) {
-    // An object with an origin of its own keeps its corners relative to it.
-    let c = origin.unwrap_or(c);
-    let mut verts: Vec<V3> = Vec::new();
-    let mut index: FxHashMap<[i32; 3], u32> = FxHashMap::default();
-    let mut corners: Vec<u32> = Vec::with_capacity(list.len() * 4);
-    let mut slots: Vec<u32> = Vec::new();
-    let mut slot_of: FxHashMap<u32, u16> = FxHashMap::default();
-    let mut face_slot: Vec<u16> = Vec::with_capacity(list.len());
-    for &i in list {
-        let f = &faces[i as usize];
-        for p in f.p {
-            let next = verts.len() as u32;
-            let v = if weld {
-                *index
-                    .entry(p.map(|v| (v * 2048.0).round() as i32))
-                    .or_insert(next)
-            } else {
-                next
-            };
-            if v == next {
-                verts.push(to_blender(p, c));
-            }
-            corners.push(v);
-        }
-        face_slot.push(*slot_of.entry(f.mat).or_insert_with(|| {
-            slots.push(f.mat);
-            slots.len() as u16 - 1
-        }));
-    }
-    let mut d = Vec::with_capacity(verts.len() * 12 + list.len() * 54);
-    d.extend(verts.iter().flatten().flat_map(|v| v.to_le_bytes()));
-    d.extend(corners.iter().flat_map(|v| v.to_le_bytes()));
-    for &i in list {
-        for [u, v] in faces[i as usize].uv {
-            d.extend(u.to_le_bytes());
-            d.extend((1.0 - v).to_le_bytes());
-        }
-    }
-    for &i in list {
-        let f = &faces[i as usize];
-        d.extend([f.tint[0], f.tint[1], f.tint[2], if f.sky { 255 } else { 0 }]);
-    }
-    d.extend(face_slot.iter().flat_map(|v| v.to_le_bytes()));
-    let pad = d.len().next_multiple_of(4) - d.len();
-    d.extend(std::iter::repeat_n(0u8, pad));
-    (
-        json!({ "name": name, "verts": verts.len(), "faces": list.len(), "materials": slots }),
-        d,
-    )
-}
-
 // ------------------------------------------------------------ flat face lists
 
 /// Faces with their overlays split off as separate, slightly raised faces, for
 /// outputs that cannot layer two textures in one material.
-pub fn split_overlays(mesh: &Mesh) -> (Vec<Face>, Vec<Material>) {
+fn split_overlays(mesh: &Mesh) -> (Vec<Vec<Face>>, Vec<Material>) {
     let mut mats: Vec<Material> = mesh
         .materials
         .iter()
@@ -732,25 +661,28 @@ pub fn split_overlays(mesh: &Mesh) -> (Vec<Face>, Vec<Material>) {
             Some(mats.len() as u32 - 1)
         })
         .collect();
-    let mut faces = Vec::with_capacity(mesh.faces.len());
-    for f in &mesh.faces {
-        let Some(m) = over[f.mat as usize] else {
-            faces.push(f.clone());
-            continue;
-        };
-        faces.push(Face {
-            tint: [255; 3],
-            ..f.clone()
-        });
-        let n = normal(&f.p);
-        let p = f.p.map(|p| std::array::from_fn(|i| p[i] + n[i] * 0.004));
-        faces.push(Face {
-            p,
-            mat: m,
-            ..f.clone()
-        });
-    }
-    (faces, mats)
+    let split = |portion: &Vec<Face>| {
+        let mut faces = Vec::with_capacity(portion.len());
+        for f in portion {
+            let Some(m) = over[f.mat as usize] else {
+                faces.push(f.clone());
+                continue;
+            };
+            faces.push(Face {
+                tint: [255; 3],
+                ..f.clone()
+            });
+            let n = normal(&f.p);
+            let p = f.p.map(|p| std::array::from_fn(|i| p[i] + n[i] * 0.004));
+            faces.push(Face {
+                p,
+                mat: m,
+                ..f.clone()
+            });
+        }
+        faces
+    };
+    (mesh.faces.par_iter().map(split).collect(), mats)
 }
 
 fn linear(c: u8) -> f32 {
@@ -761,6 +693,33 @@ fn linear(c: u8) -> f32 {
         ((c + 0.055) / 1.055).powf(2.4)
     }
 }
+
+/// The faces of one object that share a material: which ones of each portion.
+#[derive(Default)]
+struct Batch(Vec<(usize, Vec<u32>)>);
+
+impl Batch {
+    fn len(&self) -> usize {
+        self.0.iter().map(|(_, l)| l.len()).sum()
+    }
+
+    /// The corners that its box reaches between.
+    fn reach(&self, faces: &[Vec<Face>], at: &(dyn Fn(V3) -> V3 + Sync)) -> [V3; 2] {
+        let wider = |[lo, hi]: [V3; 2], [a, b]: [V3; 2]| {
+            [std::array::from_fn(|i| lo[i].min(a[i])), std::array::from_fn(|i| hi[i].max(b[i]))]
+        };
+        let none = [[f32::MAX; 3], [f32::MIN; 3]];
+        let of = |(n, list): &(usize, Vec<u32>)| {
+            let corners = list.iter().flat_map(|&i| faces[*n][i as usize].p);
+            corners.map(at).fold(none, |r, p| wider(r, [p, p]))
+        };
+        self.0.par_iter().map(of).reduce(|| none, wider)
+    }
+}
+
+/// Bytes that a face takes up in a GLB: positions, normals, UVs, colours and
+/// the corners of its two triangles.
+const GLB_FACE: [usize; 5] = [48, 48, 32, 32, 24];
 
 pub fn glb(assets: &Assets, mesh: &Mesh, eo: &ExportOptions) -> Vec<u8> {
     let (faces, mats) = split_overlays(mesh);
@@ -782,6 +741,7 @@ pub fn glb(assets: &Assets, mesh: &Mesh, eo: &ExportOptions) -> Vec<u8> {
         views.len() - 1
     };
     let mut materials = Vec::new();
+    let mut last = None;
     for (m, i) in mats.iter().zip(&infos) {
         let t = assets.tex(m.tex);
         let mut image = |bin: &mut Vec<u8>, name: &str, px: &dyn Fn() -> Vec<u8>| {
@@ -820,74 +780,58 @@ pub fn glb(assets: &Assets, mesh: &Mesh, eo: &ExportOptions) -> Vec<u8> {
         }
         materials.push(v);
     }
-    let mut groups: Vec<std::collections::BTreeMap<u32, Vec<u32>>> =
-        vec![Default::default(); mesh.groups.len()];
-    for (i, f) in faces.iter().enumerate() {
-        groups[f.group as usize]
-            .entry(f.mat)
-            .or_default()
-            .push(i as u32);
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let sort = |portion: &Vec<Face>| {
+        let mut lists: FxHashMap<(u32, u32), Vec<u32>> = FxHashMap::default();
+        for (i, f) in portion.iter().enumerate() {
+            lists.entry((f.group, f.mat)).or_default().push(i as u32);
+        }
+        lists
+    };
+    let mut batches: BTreeMap<(u32, u32), Batch> = BTreeMap::new();
+    for (n, lists) in faces.par_iter().map(sort).collect::<Vec<_>>().into_iter().enumerate() {
+        for (key, list) in lists {
+            batches.entry(key).or_default().0.push((n, list));
+        }
     }
     let c = center(mesh);
-    let (mut meshes, mut nodes) = (Vec::new(), Vec::new());
-    for (g, by_mat) in groups.iter().enumerate().filter(|g| !g.1.is_empty()) {
-        let mut prims = Vec::new();
-        for (m, list) in by_mat {
-            let n = list.len();
-            let (mut pos, mut nor, mut uv, mut col, mut idx) = (
-                Vec::with_capacity(n * 48),
-                Vec::with_capacity(n * 48),
-                Vec::with_capacity(n * 32),
-                Vec::with_capacity(n * 32),
-                Vec::with_capacity(n * 24),
-            );
-            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            for (k, &i) in list.iter().enumerate() {
-                let f = &faces[i as usize];
-                let nrm = normal(&f.p);
-                let rgb = f.tint.map(|t| (linear(t) * 65535.0).round() as u16);
-                for j in 0..4 {
-                    for a in 0..3 {
-                        let v = (f.p[j][a] - c[a]) * eo.scale;
-                        lo[a] = lo[a].min(v);
-                        hi[a] = hi[a].max(v);
-                        pos.extend(v.to_le_bytes());
-                        nor.extend(nrm[a].to_le_bytes());
-                        col.extend(rgb[a].to_le_bytes());
-                    }
-                    col.extend(u16::MAX.to_le_bytes());
-                    uv.extend(f.uv[j].iter().flat_map(|v| v.to_le_bytes()));
-                }
-                for o in [0, 1, 2, 0, 2, 3] {
-                    idx.extend((k as u32 * 4 + o).to_le_bytes());
-                }
+    let at = |p: V3| std::array::from_fn(|a| (p[a] - c[a]) * eo.scale);
+    let (mut meshes, mut nodes) = (Vec::<Value>::new(), Vec::new());
+    // Where everything goes comes first, so that it can all be filled in at once.
+    let mut end = bin.len();
+    for (&(group, m), batch) in &batches {
+        let n = batch.len();
+        let [lo, hi] = batch.reach(&faces, &at);
+        let mut array = |each: usize, target: u32, ty: &str, comp: u32, count: usize| {
+            views.push(json!({ "buffer": 0, "byteOffset": end, "byteLength": n * each, "target": target }));
+            end += n * each;
+            accessors.push(json!({ "bufferView": views.len() - 1, "componentType": comp, "count": count, "type": ty }));
+            accessors.len() - 1
+        };
+        let [each_p, each_n, each_u, each_c, each_i] = GLB_FACE;
+        let p = array(each_p, 34962, "VEC3", 5126, n * 4);
+        let no = array(each_n, 34962, "VEC3", 5126, n * 4);
+        let u = array(each_u, 34962, "VEC2", 5126, n * 4);
+        let co = array(each_c, 34962, "VEC4", 5123, n * 4);
+        let ix = array(each_i, 34963, "SCALAR", 5125, n * 6);
+        accessors[p]["min"] = json!(lo);
+        accessors[p]["max"] = json!(hi);
+        accessors[co]["normalized"] = json!(true);
+        let prim = json!({
+            "attributes": { "POSITION": p, "NORMAL": no, "TEXCOORD_0": u, "COLOR_0": co },
+            "indices": ix,
+            "material": m,
+        });
+        let name = &mesh.groups[group as usize];
+        match meshes.last_mut().filter(|_| last == Some(group)) {
+            Some(m) => m["primitives"].as_array_mut().unwrap().push(prim),
+            None => {
+                meshes.push(json!({ "name": name, "primitives": [prim] }));
+                nodes.push(json!({ "name": name, "mesh": meshes.len() - 1 }));
             }
-            let mut acc =
-                |bin: &mut Vec<u8>, data: &[u8], ty: &str, comp: u32, count: usize, idx: bool| {
-                    let v = view(bin, data, Some(if idx { 34963 } else { 34962 }));
-                    accessors.push(
-                    json!({ "bufferView": v, "componentType": comp, "count": count, "type": ty }),
-                );
-                    accessors.len() - 1
-                };
-            let p = acc(&mut bin, &pos, "VEC3", 5126, n * 4, false);
-            let no = acc(&mut bin, &nor, "VEC3", 5126, n * 4, false);
-            let u = acc(&mut bin, &uv, "VEC2", 5126, n * 4, false);
-            let co = acc(&mut bin, &col, "VEC4", 5123, n * 4, false);
-            let ix = acc(&mut bin, &idx, "SCALAR", 5125, n * 6, true);
-            accessors[p]["min"] = json!(lo);
-            accessors[p]["max"] = json!(hi);
-            accessors[co]["normalized"] = json!(true);
-            prims.push(json!({
-                "attributes": { "POSITION": p, "NORMAL": no, "TEXCOORD_0": u, "COLOR_0": co },
-                "indices": ix,
-                "material": m,
-            }));
         }
-        meshes.push(json!({ "name": mesh.groups[g], "primitives": prims }));
-        nodes.push(json!({ "name": mesh.groups[g], "mesh": meshes.len() - 1 }));
+        last = Some(group);
     }
-    bin.resize(bin.len().next_multiple_of(4), 0);
     let mut doc = json!({
         "asset": { "version": "2.0", "generator": "Quarry" },
         "scene": 0,
@@ -901,24 +845,53 @@ pub fn glb(assets: &Assets, mesh: &Mesh, eo: &ExportOptions) -> Vec<u8> {
         "samplers": [{ "magFilter": 9728, "minFilter": 9728, "wrapS": 10497, "wrapT": 10497 }],
         "accessors": accessors,
         "bufferViews": views,
-        "buffers": [{ "byteLength": bin.len() }],
+        "buffers": [{ "byteLength": end }],
     });
     if mats.iter().any(|m| m.emit > 0) {
         doc["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
     }
     let mut js = serde_json::to_vec(&doc).unwrap();
     js.resize(js.len().next_multiple_of(4), b' ');
-    let total = 12 + 8 + js.len() + 8 + bin.len();
-    let mut out = Vec::with_capacity(total);
-    out.extend(b"glTF");
-    out.extend(2u32.to_le_bytes());
-    out.extend((total as u32).to_le_bytes());
-    out.extend((js.len() as u32).to_le_bytes());
-    out.extend(b"JSON");
-    out.extend(js);
-    out.extend((bin.len() as u32).to_le_bytes());
-    out.extend(b"BIN\0");
-    out.extend(bin);
+    let head = 12 + 8 + js.len() + 8;
+    let mut out = vec![0; head + end];
+    let sizes = |n: usize| (n as u32).to_le_bytes();
+    let start: [&[u8]; 9] = [
+        b"glTF",
+        &sizes(2),
+        &sizes(head + end),
+        &sizes(js.len()),
+        b"JSON",
+        &js,
+        &sizes(end),
+        b"BIN\0",
+        &bin,
+    ];
+    let start = start.concat();
+    let (first, mut rest) = out.split_at_mut(start.len());
+    first.copy_from_slice(&start);
+    let shade: Vec<[u8; 2]> = (0..=255).map(|t| ((linear(t) * 65535.0).round() as u16).to_le_bytes()).collect();
+    let mut jobs = Vec::new();
+    for batch in batches.values() {
+        let before = starts(batch.0.iter().map(|(_, l)| l.len()));
+        let mut arrays = GLB_FACE.map(|each| {
+            let (now, later) = std::mem::take(&mut rest).split_at_mut(batch.len() * each);
+            rest = later;
+            shares(now, &before, each).into_iter()
+        });
+        for ((n, list), k) in batch.0.iter().zip(before) {
+            jobs.push((&faces[*n], list, k, arrays.each_mut().map(|a| a.next().unwrap())));
+        }
+    }
+    jobs.into_par_iter().for_each(|(faces, list, before, [pos, nor, uv, col, idx])| {
+        let list = || list.iter().map(|&i| &faces[i as usize]);
+        put(pos, list().flat_map(|f| f.p).flat_map(at).map(f32::to_le_bytes));
+        put(nor, list().flat_map(|f| [normal(&f.p); 4]).flatten().map(f32::to_le_bytes));
+        put(uv, list().flat_map(|f| f.uv).flatten().map(f32::to_le_bytes));
+        let rgba = |f: &Face| [shade[f.tint[0] as usize], shade[f.tint[1] as usize], shade[f.tint[2] as usize], [255; 2]];
+        put(col, list().flat_map(|f| [rgba(f); 4]).flatten());
+        let corners = (before..).flat_map(|k| [0, 1, 2, 0, 2, 3].map(|c| (k as u32 * 4 + c).to_le_bytes()));
+        put(idx, corners);
+    });
     out
 }
 
@@ -944,33 +917,25 @@ pub fn preview(assets: &Assets, mesh: &Mesh) -> Vec<u8> {
     let size = size
         .next_power_of_two()
         .clamp(16, if layers.len() > 600 { 32 } else { 64 });
-    let mut px = Vec::with_capacity(layers.len() * (size * size * 4) as usize);
-    for &t in &layers {
-        let t = assets.tex(t);
-        for y in 0..size {
-            for x in 0..size {
-                px.extend(t.sample(
-                    (x as f32 + 0.5) / size as f32,
-                    (y as f32 + 0.5) / size as f32,
-                ));
-            }
-        }
-    }
     // Opaque first, see-through last, so blending works out in one pass each.
-    let rank = |f: &Face| match mats[f.mat as usize].surface {
-        Surface::Solid | Surface::Cutout => 0u8,
-        Surface::Translucent => 1,
-        Surface::Water => 2,
-    };
-    let mut order: Vec<u32> = (0..faces.len() as u32).collect();
-    order.sort_by_key(|&i| rank(&faces[i as usize]));
-    let solid = order
+    let ranks: Vec<usize> = mats
         .iter()
-        .take_while(|&&i| rank(&faces[i as usize]) == 0)
-        .count();
+        .map(|m| match m.surface {
+            Surface::Solid | Surface::Cutout => 0,
+            Surface::Translucent => 1,
+            Surface::Water => 2,
+        })
+        .collect();
+    let count = |portion: &Vec<Face>| {
+        let mut n = [0; 3];
+        portion.iter().for_each(|f| n[ranks[f.mat as usize]] += 1);
+        n
+    };
+    let counts: Vec<[usize; 3]> = faces.par_iter().map(count).collect();
+    let total: usize = counts.iter().flatten().sum();
     let head = json!({
-        "faces": faces.len(),
-        "solid": solid,
+        "faces": total,
+        "solid": counts.iter().map(|c| c[0]).sum::<usize>(),
         "layers": layers.len(),
         "texSize": size,
         "size": mesh.size,
@@ -982,25 +947,41 @@ pub fn preview(assets: &Assets, mesh: &Mesh) -> Vec<u8> {
     });
     let mut js = serde_json::to_vec(&head).unwrap();
     js.resize(js.len().next_multiple_of(4), b' ');
-    let mut out = Vec::with_capacity(js.len() + px.len() + faces.len() * 4 * 28);
-    out.extend((js.len() as u32).to_le_bytes());
-    out.extend(js);
-    out.extend(px);
-    // Interleaved corners: position, uv, tint + glow, layer + facing.
-    for i in order {
-        let f = &faces[i as usize];
-        let m = &mats[f.mat as usize];
-        let n = normal(&f.p).map(|v| (v * 127.0) as i8 as u8);
-        for j in 0..4 {
-            out.extend(f.p[j].iter().chain(&f.uv[j]).flat_map(|v| v.to_le_bytes()));
-            out.extend([f.tint[0], f.tint[1], f.tint[2], m.emit * 17]);
+    let layer = (size * size * 4) as usize;
+    let mut out = vec![0; 4 + js.len() + layers.len() * layer + total * PREVIEW_FACE];
+    let (text, rest) = out.split_at_mut(4 + js.len());
+    text[..4].copy_from_slice(&(js.len() as u32).to_le_bytes());
+    text[4..].copy_from_slice(&js);
+    let (px, rest) = rest.split_at_mut(layers.len() * layer);
+    px.par_chunks_exact_mut(layer).zip(&layers).for_each(|(px, &t)| {
+        let t = &assets.tex(t);
+        let middle = |v: u32| (v as f32 + 0.5) / size as f32;
+        put(px, (0..size).flat_map(|y| (0..size).map(move |x| t.sample(middle(x), middle(y)))));
+    });
+    // A record per face: its corners, their places in the texture, tint + glow,
+    // layer and facing. Saying what the corners share only once makes a third less to send.
+    let before = starts((0..3).flat_map(|rank| counts.iter().map(move |c| c[rank])));
+    shares(rest, &before, PREVIEW_FACE).into_par_iter().enumerate().for_each(|(i, to)| {
+        let (rank, portion) = (i / faces.len(), &faces[i % faces.len()]);
+        let list = portion.iter().filter(|f| ranks[f.mat as usize] == rank);
+        for (to, f) in to.chunks_exact_mut(PREVIEW_FACE).zip(list) {
+            let m = &mats[f.mat as usize];
+            let n = normal(&f.p).map(|v| (v * 127.0) as i8 as u8);
             let l = layer_of[&m.tex].to_le_bytes();
-            out.extend([l[0], l[1], 0, (m.surface == Surface::Water) as u8]);
-            out.extend([n[0], n[1], n[2], 0]);
+            let look = [
+                [f.tint[0], f.tint[1], f.tint[2], m.emit * 17],
+                [l[0], l[1], 0, (m.surface == Surface::Water) as u8],
+                [n[0], n[1], n[2], 0],
+            ];
+            let places = f.p.iter().flatten().chain(f.uv.iter().flatten());
+            put(to, places.map(|v| v.to_le_bytes()).chain(look));
         }
-    }
+    });
     out
 }
+
+/// Bytes that a face takes up in the preview.
+const PREVIEW_FACE: usize = 4 * (12 + 8 + 3);
 
 #[cfg(test)]
 mod tests {
